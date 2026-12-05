@@ -27,6 +27,7 @@
     "prepare": "npm run build:types",
     "prepublishOnly": "npm run build:types",
     "start": "node src/cube.js",
+    "editor": "npm start --prefix scene-editor",
     "cube": "node src/cube.js",
     "controls": "node src/controls.js",
     "visible": "node src/visible.js",
