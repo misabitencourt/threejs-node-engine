@@ -1,7 +1,13 @@
 /**
- * Scene element selection, 2D selection outline (blue square around the
- * selected 2D element), and drag-to-move for selected 2D elements.
+ * Scene element selection. A selected 2D element gets a blue screen outline
+ * and can be dragged. A selected 3D element gets a transparent cube around
+ * its world bounds, with red, green, and blue arrows at the bottom pointing
+ * along +X, +Y, and +Z. Dragging an arrow moves the object along that axis.
+ * Red, green, and blue donuts around the center show rotation about X, Y, and Z.
+ * Dragging a donut turns the object about that axis.
+ * Clicking the preview picks either.
  */
+import * as THREE from 'three';
 import { hitBox } from './menu.js';
 import { editorLayout } from './shell.js';
 
@@ -40,6 +46,15 @@ export function is2DEntry(entry) {
     Array.isArray(entry.position) &&
     Array.isArray(entry.size)
   );
+}
+
+/**
+ * World object that can be raycast and wrapped. HUD and backgrounds are not.
+ * @param {object | null | undefined} entry
+ * @returns {boolean}
+ */
+function is3DEntry(entry) {
+  return !!entry?.root?.isObject3D && entry.mount !== 'camera' && entry.mount !== 'background';
 }
 
 /**
@@ -188,6 +203,399 @@ export function pick2DElementIndex(mx, my, state, entries) {
   return bestIndex;
 }
 
+const raycaster = new THREE.Raycaster();
+const boundsBox = new THREE.Box3();
+const boundsSize = new THREE.Vector3();
+const boundsCenter = new THREE.Vector3();
+const CUBE_OPACITY = 0.22;
+const AXIS_COLORS = {
+  x: 0xff2b2b,
+  y: 0x2bd14a,
+  z: 0x2b6bff,
+};
+
+/** @type {THREE.Mesh | null} */
+let boundsCube = null;
+/** @type {THREE.Group | null} */
+let axisGizmo = null;
+/** @type {THREE.Group | null} */
+let rotateGizmo = null;
+
+/**
+ * Unit arrow along +Y. The gizmo scales it and rotates it onto each axis.
+ * @param {number} color
+ * @param {'x' | 'y' | 'z'} axis
+ */
+function createAxisArrow(color, axis) {
+  const material = new THREE.MeshBasicMaterial({
+    color,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.72, 8), material);
+  shaft.position.y = 0.36;
+  const head = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.28, 10), material);
+  head.position.y = 0.86;
+  const pick = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.16, 0.16, 1, 8),
+    new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthTest: false,
+      depthWrite: false,
+    }),
+  );
+  pick.position.y = 0.5;
+  pick.userData.axis = axis;
+  const arrow = new THREE.Group();
+  arrow.userData.axis = axis;
+  arrow.add(shaft, head, pick);
+  for (const part of [shaft, head, pick]) {
+    part.frustumCulled = false;
+    part.renderOrder = 20;
+    part.userData.axis = axis;
+  }
+  return arrow;
+}
+
+/**
+ * Unit donut in the XY plane, so its hole points along +Z.
+ * Rotated copies circle the other two axes.
+ * @param {number} color
+ * @param {'x' | 'y' | 'z'} axis
+ */
+function createRotationRing(color, axis) {
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(1, 0.028, 12, 48),
+    new THREE.MeshBasicMaterial({
+      color,
+      depthTest: false,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+  );
+  const pick = new THREE.Mesh(
+    new THREE.TorusGeometry(1, 0.09, 8, 24),
+    new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthTest: false,
+      depthWrite: false,
+    }),
+  );
+  const group = new THREE.Group();
+  group.userData.axis = axis;
+  group.add(ring, pick);
+  for (const part of [ring, pick]) {
+    part.frustumCulled = false;
+    part.renderOrder = 18;
+    part.userData.axis = axis;
+  }
+  return group;
+}
+
+function ensureSelectionHelpers(scene) {
+  if (!boundsCube) {
+    boundsCube = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshBasicMaterial({
+        color: SELECTION_COLOR,
+        transparent: true,
+        opacity: CUBE_OPACITY,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    boundsCube.name = 'selection-bounds';
+    boundsCube.frustumCulled = false;
+    boundsCube.renderOrder = 10;
+  }
+  if (!axisGizmo) {
+    axisGizmo = new THREE.Group();
+    axisGizmo.name = 'selection-axes';
+    const axes = [
+      { name: 'x', color: AXIS_COLORS.x, rotation: [0, 0, -Math.PI / 2] },
+      { name: 'y', color: AXIS_COLORS.y, rotation: [0, 0, 0] },
+      { name: 'z', color: AXIS_COLORS.z, rotation: [Math.PI / 2, 0, 0] },
+    ];
+    for (const axis of axes) {
+      const arrow = createAxisArrow(axis.color, axis.name);
+      arrow.rotation.set(axis.rotation[0], axis.rotation[1], axis.rotation[2]);
+      axisGizmo.add(arrow);
+    }
+  }
+  if (!rotateGizmo) {
+    rotateGizmo = new THREE.Group();
+    rotateGizmo.name = 'selection-rotate';
+    const rings = [
+      { name: 'x', color: AXIS_COLORS.x, rotation: [0, Math.PI / 2, 0] },
+      { name: 'y', color: AXIS_COLORS.y, rotation: [Math.PI / 2, 0, 0] },
+      { name: 'z', color: AXIS_COLORS.z, rotation: [0, 0, 0] },
+    ];
+    for (const ring of rings) {
+      const donut = createRotationRing(ring.color, ring.name);
+      donut.rotation.set(ring.rotation[0], ring.rotation[1], ring.rotation[2]);
+      rotateGizmo.add(donut);
+    }
+  }
+  if (boundsCube.parent !== scene) scene.add(boundsCube);
+  if (axisGizmo.parent !== scene) scene.add(axisGizmo);
+  if (rotateGizmo.parent !== scene) scene.add(rotateGizmo);
+}
+
+function hideSelectionHelpers() {
+  if (boundsCube) boundsCube.visible = false;
+  if (axisGizmo) axisGizmo.visible = false;
+  if (rotateGizmo) rotateGizmo.visible = false;
+}
+
+/**
+ * Transparent world-axis cube around `entry`, with RGB axis arrows
+ * at the bottom and RGB rotation donuts around the center.
+ * @param {object | null | undefined} scene
+ * @param {object | null | undefined} entry
+ */
+function syncBoundsCube(scene, entry) {
+  if (!scene) return;
+  ensureSelectionHelpers(scene);
+
+  if (!is3DEntry(entry) || entry.visible === false) {
+    hideSelectionHelpers();
+    return;
+  }
+
+  boundsBox.setFromObject(entry.root);
+  if (boundsBox.isEmpty()) {
+    hideSelectionHelpers();
+    return;
+  }
+
+  boundsBox.getSize(boundsSize);
+  boundsBox.getCenter(boundsCenter);
+  const pad = Math.max(0.05, Math.max(boundsSize.x, boundsSize.y, boundsSize.z) * 0.02);
+  boundsCube.visible = true;
+  boundsCube.position.copy(boundsCenter);
+  boundsCube.scale.set(
+    Math.max(0.05, boundsSize.x) + pad,
+    Math.max(0.05, boundsSize.y) + pad,
+    Math.max(0.05, boundsSize.z) + pad,
+  );
+
+  const reach = Math.max(boundsSize.x, boundsSize.y, boundsSize.z);
+  axisGizmo.visible = true;
+  axisGizmo.position.set(boundsCenter.x, boundsBox.min.y, boundsCenter.z);
+  axisGizmo.scale.setScalar(Math.max(0.7, reach * 0.55));
+
+  rotateGizmo.visible = true;
+  rotateGizmo.position.copy(boundsCenter);
+  rotateGizmo.scale.setScalar(Math.max(0.55, reach * 0.72));
+}
+
+/**
+ * Closest visible 3D element under the preview cursor, or `-1`.
+ * Uses the preview camera (not the full-window aspect the HUD keeps).
+ * @param {object} ctx
+ * @param {number} mx
+ * @param {number} my
+ * @param {{ x: number, y: number, w: number, h: number }} preview
+ * @param {object[]} state
+ * @param {(object | null | undefined)[]} entries
+ * @returns {number}
+ */
+/**
+ * Point the shared raycaster through the preview pixel. Restores the camera
+ * aspect the HUD uses.
+ * @param {object} camera
+ * @param {number} mx
+ * @param {number} my
+ * @param {{ x: number, y: number, w: number, h: number }} preview
+ */
+function aimRaycaster(camera, mx, my, preview) {
+  const prevAspect = camera.aspect;
+  camera.aspect = preview.w / Math.max(1, preview.h);
+  camera.updateProjectionMatrix();
+  try {
+    raycaster.setFromCamera(
+      {
+        x: ((mx - preview.x) / preview.w) * 2 - 1,
+        y: -((my - preview.y) / preview.h) * 2 + 1,
+      },
+      camera,
+    );
+  } finally {
+    camera.aspect = prevAspect;
+    camera.updateProjectionMatrix();
+  }
+}
+
+/**
+ * World axis the arrow points along. The gizmo is not rotated with the object.
+ * @param {'x' | 'y' | 'z'} axis
+ * @param {THREE.Vector3} target
+ */
+function axisVector(axis, target) {
+  if (axis === 'x') return target.set(1, 0, 0);
+  if (axis === 'y') return target.set(0, 1, 0);
+  return target.set(0, 0, 1);
+}
+
+const _camPos = new THREE.Vector3();
+const _view = new THREE.Vector3();
+const _side = new THREE.Vector3();
+const _normal = new THREE.Vector3();
+const _axis = new THREE.Vector3();
+const _fallback = new THREE.Vector3();
+const _hit = new THREE.Vector3();
+
+/**
+ * Plane that contains `axisDir` through `origin` and faces the camera, so a
+ * mouse ray can be measured along that axis.
+ * @param {THREE.Vector3} axisDir
+ * @param {THREE.Vector3} origin
+ * @param {THREE.Vector3} cameraPosition
+ */
+function axisDragPlane(axisDir, origin, cameraPosition) {
+  _view.subVectors(cameraPosition, origin);
+  _side.crossVectors(axisDir, _view);
+  if (_side.lengthSq() < 1e-8) {
+    _side.crossVectors(axisDir, _fallback.set(0, 1, 0));
+    if (_side.lengthSq() < 1e-8) _side.crossVectors(axisDir, _fallback.set(1, 0, 0));
+  }
+  _normal.crossVectors(_side, axisDir).normalize();
+  return new THREE.Plane().setFromNormalAndCoplanarPoint(_normal, origin);
+}
+
+/**
+ * @param {object | null | undefined} def
+ * @param {THREE.Object3D} root
+ * @returns {[number, number, number]}
+ */
+function positionOf(def, root) {
+  const p = def?.position;
+  if (Array.isArray(p) && p.length >= 3) {
+    const x = Number(p[0]);
+    const y = Number(p[1]);
+    const z = Number(p[2]);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return [x, y, z];
+  }
+  return [root.position.x, root.position.y, root.position.z];
+}
+
+/**
+ * @param {object} ctx
+ * @param {number} mx
+ * @param {number} my
+ * @param {{ x: number, y: number, w: number, h: number }} preview
+ * @returns {'x' | 'y' | 'z' | null}
+ */
+/**
+ * Closest arrow or donut under the ray already aimed by the caller.
+ * @param {THREE.Object3D | null} root
+ * @returns {{ axis: 'x' | 'y' | 'z', distance: number } | null}
+ */
+function closestHandleHit(root) {
+  if (!root?.visible) return null;
+  root.updateMatrixWorld(true);
+  /** @type {{ axis: 'x' | 'y' | 'z', distance: number } | null} */
+  let best = null;
+  for (const hit of raycaster.intersectObject(root, true)) {
+    let object = hit.object;
+    while (object && object !== root) {
+      const axis = object.userData?.axis;
+      if (axis === 'x' || axis === 'y' || axis === 'z') {
+        if (!best || hit.distance < best.distance) best = { axis, distance: hit.distance };
+        break;
+      }
+      object = object.parent;
+    }
+  }
+  return best;
+}
+
+/**
+ * The front-most move arrow or rotation donut under the cursor.
+ * @param {object} ctx
+ * @param {number} mx
+ * @param {number} my
+ * @param {{ x: number, y: number, w: number, h: number }} preview
+ * @returns {{ kind: 'move' | 'rotate', axis: 'x' | 'y' | 'z' } | null}
+ */
+function pickTransformHandle(ctx, mx, my, preview) {
+  const camera = ctx.camera;
+  if (!camera || preview.w < 1 || preview.h < 1) return null;
+  aimRaycaster(camera, mx, my, preview);
+  const move = closestHandleHit(axisGizmo);
+  const rotate = closestHandleHit(rotateGizmo);
+  if (move && (!rotate || move.distance <= rotate.distance)) return { kind: 'move', axis: move.axis };
+  if (rotate) return { kind: 'rotate', axis: rotate.axis };
+  return null;
+}
+
+const _basisU = new THREE.Vector3();
+const _basisV = new THREE.Vector3();
+const _turn = new THREE.Quaternion();
+
+/**
+ * Right-handed basis on the plane normal to `axis`. `u × v = axis`.
+ * @param {THREE.Vector3} axis
+ * @param {THREE.Vector3} u
+ * @param {THREE.Vector3} v
+ */
+function ringBasis(axis, u, v) {
+  const ref = Math.abs(axis.y) < 0.9 ? _fallback.set(0, 1, 0) : _fallback.set(1, 0, 0);
+  u.crossVectors(ref, axis).normalize();
+  v.crossVectors(axis, u).normalize();
+}
+
+/**
+ * Signed angle of `point` around `center` in the ring basis. Increases with
+ * a positive Euler turn about that axis.
+ * @param {THREE.Vector3} point
+ * @param {THREE.Vector3} center
+ * @param {THREE.Vector3} u
+ * @param {THREE.Vector3} v
+ */
+function ringAngle(point, center, u, v) {
+  _view.subVectors(point, center);
+  return Math.atan2(_view.dot(v), _view.dot(u));
+}
+
+/**
+ * @param {object | null | undefined} def
+ * @param {THREE.Object3D} root
+ * @returns {[number, number, number]}
+ */
+function rotationOf(def, root) {
+  const r = def?.rotation;
+  if (Array.isArray(r) && r.length >= 3) {
+    const x = Number(r[0]);
+    const y = Number(r[1]);
+    const z = Number(r[2]);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return [x, y, z];
+  }
+  return [root.rotation.x, root.rotation.y, root.rotation.z];
+}
+
+function pick3DElementIndex(ctx, mx, my, preview, state, entries) {
+  const camera = ctx.camera;
+  if (!camera || preview.w < 1 || preview.h < 1) return -1;
+
+  aimRaycaster(camera, mx, my, preview);
+
+  let bestIndex = -1;
+  let bestDistance = Infinity;
+  const count = Math.min(state.length, entries.length);
+  for (let i = 0; i < count; i++) {
+    const entry = entries[i];
+    if (!state[i] || !is3DEntry(entry) || entry.visible === false) continue;
+    const hit = raycaster.intersectObject(entry.root, true)[0];
+    if (!hit || hit.distance >= bestDistance) continue;
+    bestDistance = hit.distance;
+    bestIndex = i;
+  }
+  return bestIndex;
+}
+
 /**
  * Element definitions for the 4 edges of the blue selection rectangle and the
  * top-right drag readout.
@@ -245,7 +653,8 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
   let prevLeft = false;
   /**
    * @type {{
-   *   mode: 'move' | 'scale',
+   *   mode: 'move' | 'scale' | 'axis' | 'rotate',
+   *   axis?: 'x' | 'y' | 'z',
    *   corner?: 'nw' | 'ne' | 'sw' | 'se',
    *   index: number,
    *   def: object,
@@ -261,6 +670,22 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
    *   anchorY: number,
    *   hasSizeDef: boolean,
    *   startSizeDef: unknown,
+   *   startRootX: number,
+   *   startRootY: number,
+   *   startRootZ: number,
+   *   startDefX: number,
+   *   startDefY: number,
+   *   startDefZ: number,
+   *   plane: THREE.Plane,
+   *   startHit: THREE.Vector3,
+   *   center: THREE.Vector3,
+   *   basisU: THREE.Vector3,
+   *   basisV: THREE.Vector3,
+   *   startRot: [number, number, number],
+   *   startQuat: THREE.Quaternion,
+   *   hadRotation: boolean,
+   *   angle: number,
+   *   turned: number,
    *   moved: boolean,
    * } | null}
    */
@@ -425,8 +850,233 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
     active.def.position = [nextPx, nextPy];
   }
 
+  /**
+   * @param {object} ctx
+   * @param {{ x: number, y: number, w: number, h: number }} preview
+   * @param {number} index
+   * @param {object} def
+   * @param {object} entry
+   * @param {number} mx
+   * @param {number} my
+   * @param {'x' | 'y' | 'z'} axis
+   * @returns {boolean}
+   */
+  function startAxisDrag(ctx, preview, index, def, entry, mx, my, axis) {
+    const camera = ctx.camera;
+    const root = entry?.root;
+    if (!camera || !root || !axisGizmo) return false;
+    const dir = axisVector(axis, _axis);
+    const origin = axisGizmo.position.clone();
+    const plane = axisDragPlane(dir, origin, camera.getWorldPosition(_camPos));
+    aimRaycaster(camera, mx, my, preview);
+    if (!raycaster.ray.intersectPlane(plane, _hit)) return false;
+    const [dx, dy, dz] = positionOf(def, root);
+    drag = {
+      mode: 'axis',
+      axis,
+      index,
+      def,
+      entry,
+      startMouseX: mx,
+      startMouseY: my,
+      startPosX: 0,
+      startPosY: 0,
+      startW: 0,
+      startH: 0,
+      startBox: { x: 0, y: 0, w: 0, h: 0 },
+      anchorX: 0,
+      anchorY: 0,
+      hasSizeDef: false,
+      startSizeDef: undefined,
+      startRootX: root.position.x,
+      startRootY: root.position.y,
+      startRootZ: root.position.z,
+      startDefX: dx,
+      startDefY: dy,
+      startDefZ: dz,
+      plane,
+      startHit: _hit.clone(),
+      moved: false,
+    };
+    return true;
+  }
+
+  /**
+   * Slide the object along the arrow. The same world delta is added to the
+   * mesh and to `def.position`, even when the mesh origin is not the def center.
+   * @param {object} ctx
+   * @param {{ x: number, y: number, w: number, h: number }} preview
+   * @param {NonNullable<typeof drag>} active
+   * @param {number} mx
+   * @param {number} my
+   */
+  function applyAxisDrag(ctx, preview, active, mx, my) {
+    const camera = ctx.camera;
+    const root = active.entry?.root;
+    if (!camera || !root || !active.axis) return;
+    aimRaycaster(camera, mx, my, preview);
+    if (!raycaster.ray.intersectPlane(active.plane, _hit)) return;
+    const dir = axisVector(active.axis, _axis);
+    const delta = _hit.clone().sub(active.startHit).dot(dir);
+    if (delta === 0 && !active.moved) return;
+    active.moved = true;
+    root.position.set(
+      active.startRootX + dir.x * delta,
+      active.startRootY + dir.y * delta,
+      active.startRootZ + dir.z * delta,
+    );
+    const next = [
+      active.startDefX + dir.x * delta,
+      active.startDefY + dir.y * delta,
+      active.startDefZ + dir.z * delta,
+    ];
+    active.def.position = next;
+    if (active.entry.def && active.entry.def !== active.def) {
+      active.entry.def.position = next.slice();
+    }
+  }
+
+  /**
+   * @param {object} ctx
+   * @param {{ x: number, y: number, w: number, h: number }} preview
+   * @param {number} index
+   * @param {object} def
+   * @param {object} entry
+   * @param {number} mx
+   * @param {number} my
+   * @param {'x' | 'y' | 'z'} axis
+   * @returns {boolean}
+   */
+  function startRotateDrag(ctx, preview, index, def, entry, mx, my, axis) {
+    const camera = ctx.camera;
+    const root = entry?.root;
+    if (!camera || !root || !rotateGizmo) return false;
+    const dir = axisVector(axis, new THREE.Vector3());
+    const center = rotateGizmo.position.clone();
+    const basisU = new THREE.Vector3();
+    const basisV = new THREE.Vector3();
+    ringBasis(dir, basisU, basisV);
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(dir, center);
+    aimRaycaster(camera, mx, my, preview);
+    if (!raycaster.ray.intersectPlane(plane, _hit)) return false;
+    const [rx, ry, rz] = rotationOf(def, root);
+    const startQuat = root.quaternion.clone();
+    drag = {
+      mode: 'rotate',
+      axis,
+      index,
+      def,
+      entry,
+      startMouseX: mx,
+      startMouseY: my,
+      startPosX: 0,
+      startPosY: 0,
+      startW: 0,
+      startH: 0,
+      startBox: { x: 0, y: 0, w: 0, h: 0 },
+      anchorX: 0,
+      anchorY: 0,
+      hasSizeDef: false,
+      startSizeDef: undefined,
+      startRootX: 0,
+      startRootY: 0,
+      startRootZ: 0,
+      startDefX: 0,
+      startDefY: 0,
+      startDefZ: 0,
+      plane,
+      startHit: _hit.clone(),
+      center,
+      basisU,
+      basisV,
+      startRot: [rx, ry, rz],
+      startQuat,
+      hadRotation: Array.isArray(def.rotation),
+      angle: ringAngle(_hit, center, basisU, basisV),
+      turned: 0,
+      moved: false,
+    };
+    return true;
+  }
+
+  /**
+   * Turn the object about the donut axis. The angle is the drag around the
+   * ring, added to that Euler component.
+   * @param {object} ctx
+   * @param {{ x: number, y: number, w: number, h: number }} preview
+   * @param {NonNullable<typeof drag>} active
+   * @param {number} mx
+   * @param {number} my
+   */
+  function applyRotateDrag(ctx, preview, active, mx, my) {
+    const camera = ctx.camera;
+    const root = active.entry?.root;
+    if (!camera || !root || !active.axis || !active.center) return;
+    aimRaycaster(camera, mx, my, preview);
+    if (!raycaster.ray.intersectPlane(active.plane, _hit)) return;
+    const current = ringAngle(_hit, active.center, active.basisU, active.basisV);
+    let step = current - active.angle;
+    step = Math.atan2(Math.sin(step), Math.cos(step));
+    if (step === 0 && !active.moved) return;
+    active.angle = current;
+    active.turned += step;
+    active.moved = true;
+    const dir = axisVector(active.axis, _axis);
+    root.quaternion.copy(active.startQuat);
+    root.quaternion.premultiply(_turn.setFromAxisAngle(dir, active.turned));
+    const next = [root.rotation.x, root.rotation.y, root.rotation.z];
+    active.def.rotation = next;
+    if (active.entry.def && active.entry.def !== active.def) {
+      active.entry.def.rotation = next.slice();
+    }
+  }
+
+  /**
+   * @param {object} def
+   * @param {object} entry
+   * @param {[number, number, number]} rotation
+   * @param {boolean} hadRotation
+   */
+  function restoreRotation(def, entry, rotation, hadRotation) {
+    entry.root.rotation.set(rotation[0], rotation[1], rotation[2]);
+    if (hadRotation) {
+      def.rotation = rotation.slice();
+      if (entry.def && entry.def !== def) entry.def.rotation = rotation.slice();
+    } else {
+      delete def.rotation;
+      if (entry.def && entry.def !== def) delete entry.def.rotation;
+    }
+  }
+
   function cancelDrag() {
     if (!drag) return;
+    if (drag.mode === 'rotate') {
+      if (drag.moved && drag.entry.root) {
+        const state = getElements?.() ?? [];
+        const entries = getEntries?.() ?? [];
+        if (state[drag.index] === drag.def && entries[drag.index] === drag.entry) {
+          restoreRotation(drag.def, drag.entry, drag.startRot, drag.hadRotation);
+        }
+      }
+      drag = null;
+      return;
+    }
+    if (drag.mode === 'axis') {
+      if (drag.moved) {
+        const state = getElements?.() ?? [];
+        const entries = getEntries?.() ?? [];
+        if (state[drag.index] === drag.def && entries[drag.index] === drag.entry && drag.entry.root) {
+          drag.entry.root.position.set(drag.startRootX, drag.startRootY, drag.startRootZ);
+          const restored = [drag.startDefX, drag.startDefY, drag.startDefZ];
+          drag.def.position = restored;
+          if (drag.entry.def && drag.entry.def !== drag.def) {
+            drag.entry.def.position = restored.slice();
+          }
+        }
+      }
+      drag = null;
+      return;
+    }
     if (drag.moved) {
       const state = getElements?.() ?? [];
       const entries = getEntries?.() ?? [];
@@ -510,7 +1160,7 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
         }
       } else if (click && !options.clickBlocked && options.previewBox) {
         if (hitBox(mx, my, options.previewBox)) {
-          const picked = pick2DElementIndex(mx, my, state, entries);
+          let picked = pick2DElementIndex(mx, my, state, entries);
           const currentIdx = getSelectedIndex();
           const currentDef = currentIdx >= 0 && currentIdx < state.length ? state[currentIdx] : null;
           const currentEntry =
@@ -535,24 +1185,68 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
           }
 
           if (!handledCorner) {
-            onSelect(picked);
-            if (picked >= 0) {
-              const def = state[picked];
-              const entry = entries[picked];
-              if (def && is2DEntry(entry) && entry.visible !== false) {
-                startDrag('move', picked, def, entry, mx, my);
+            const handle =
+              picked < 0 && currentEntry && is3DEntry(currentEntry) && currentEntry.visible !== false
+                ? pickTransformHandle(ctx, mx, my, options.previewBox)
+                : null;
+            const draggedHandle =
+              handle &&
+              currentDef &&
+              (handle.kind === 'rotate'
+                ? startRotateDrag(
+                    ctx,
+                    options.previewBox,
+                    currentIdx,
+                    currentDef,
+                    currentEntry,
+                    mx,
+                    my,
+                    handle.axis,
+                  )
+                : startAxisDrag(
+                    ctx,
+                    options.previewBox,
+                    currentIdx,
+                    currentDef,
+                    currentEntry,
+                    mx,
+                    my,
+                    handle.axis,
+                  ));
+            if (!draggedHandle) {
+              if (picked < 0) {
+                picked = pick3DElementIndex(ctx, mx, my, options.previewBox, state, entries);
+              }
+              onSelect(picked);
+              if (picked >= 0) {
+                const def = state[picked];
+                const entry = entries[picked];
+                if (def && is2DEntry(entry) && entry.visible !== false) {
+                  startDrag('move', picked, def, entry, mx, my);
+                }
               }
             }
           }
         }
       } else if (drag && left) {
-        const sameTarget =
-          drag.index === getSelectedIndex() &&
-          state[drag.index] === drag.def &&
-          entries[drag.index] === drag.entry &&
-          drag.entry.visible !== false &&
-          is2DEntry(drag.entry);
-        if (!sameTarget) {
+        if (drag.mode === 'axis' || drag.mode === 'rotate') {
+          const sameTarget =
+            options.previewBox &&
+            drag.index === getSelectedIndex() &&
+            state[drag.index] === drag.def &&
+            entries[drag.index] === drag.entry &&
+            drag.entry.visible !== false &&
+            is3DEntry(drag.entry);
+          if (!sameTarget) drag = null;
+          else if (drag.mode === 'rotate') applyRotateDrag(ctx, options.previewBox, drag, mx, my);
+          else applyAxisDrag(ctx, options.previewBox, drag, mx, my);
+        } else if (
+          drag.index !== getSelectedIndex() ||
+          state[drag.index] !== drag.def ||
+          entries[drag.index] !== drag.entry ||
+          drag.entry.visible === false ||
+          !is2DEntry(drag.entry)
+        ) {
           drag = null;
         } else {
           const dx = mx - drag.startMouseX;
@@ -580,14 +1274,17 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
 
     if (!selectedEntry || selectedEntry.visible === false) {
       syncOutline(elements, null, 19, false);
+      syncBoundsCube(ctx.scene, null);
       return;
     }
 
     const box = elementScreenBox(selectedEntry);
     if (!box) {
       syncOutline(elements, null, 19, false);
+      syncBoundsCube(ctx.scene, selectedEntry);
       return;
     }
+    syncBoundsCube(ctx.scene, null);
 
     const entryZ = Number(selectedEntry.zIndex ?? selectedDef?.zIndex ?? 0) || 0;
     const boxZ = entryZ < 19 ? 19 : entryZ + 1;

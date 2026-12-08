@@ -3,6 +3,8 @@
  * in the remaining rectangle. The plus button sits in the header; its action
  * is supplied by the caller.
  */
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const HEADER_H = 44;
 export const SIDEBAR_W = 248;
@@ -12,6 +14,39 @@ const ADD_IDLE = 0x3d4658;
 const ADD_HOVER = 0x3d6ea8;
 const LINE_H = 22;
 const LIST_TOP = HEADER_H + 40;
+const EDIT_SIZE = 16;
+const ICON_GAP = 6;
+const EDIT_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/edit.png');
+const REMOVE_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/remove.png');
+
+/**
+ * Top-left of a 16px row icon. `slot` 0 is the far right (remove), 1 is just left of it (edit).
+ * @param {number} index
+ * @param {number} sidebarW
+ * @param {number} slot
+ */
+function rowIconPosition(index, sidebarW, slot) {
+  return [
+    sidebarW - 12 - EDIT_SIZE - slot * (EDIT_SIZE + ICON_GAP),
+    LIST_TOP + index * LINE_H + Math.round((LINE_H - EDIT_SIZE) / 2),
+  ];
+}
+
+/**
+ * @param {number} index
+ * @param {number} sidebarW
+ */
+function editIconPosition(index, sidebarW) {
+  return rowIconPosition(index, sidebarW, 1);
+}
+
+/**
+ * @param {number} index
+ * @param {number} sidebarW
+ */
+function removeIconPosition(index, sidebarW) {
+  return rowIconPosition(index, sidebarW, 0);
+}
 
 /**
  * Sidebar label for one scene element.
@@ -195,24 +230,31 @@ function renderPreview(renderer, render, scene, camera, width, height) {
  * @param {() => object[]} [options.getElements]  scene stack (`state`)
  * @param {() => number} [options.getSelectedIndex]
  * @param {(index: number) => void} [options.onSelect]
+ * @param {(index: number) => void} [options.onEdit]
+ * @param {(index: number, ctx: object) => void} [options.onRemove]
  */
-export function createShell({ onAdd, getElements, getSelectedIndex, onSelect }) {
+export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, onEdit, onRemove }) {
   const frame = { width: 1280, height: 720 };
   let patched = false;
   let prevLeft = false;
   /** @type {object[]} Runtime 2dtext rows, one per visible stack line. */
   const lines = [];
+  /** @type {object[]} Edit icons, one per stack line. */
+  const editIcons = [];
+  /** @type {object[]} Remove icons, one per stack line. */
+  const removeIcons = [];
   /** @type {Promise<void> | null} */
   let spawning = null;
 
   /**
-   * Keep one text row per scene element, clipped to the sidebar.
+   * Keep one text row and one edit icon per scene element, clipped to the sidebar.
    * @param {object} ctx
-   * @param {{ height: number }} win
+   * @param {{ width: number, height: number }} sidebar
+   * @param {number} windowHeight
    */
-  function syncStack(ctx, win) {
+  function syncStack(ctx, sidebar, windowHeight) {
     const stack = getElements?.() ?? [];
-    const fit = Math.max(0, Math.floor((win.height - LIST_TOP - 8) / LINE_H));
+    const fit = Math.max(0, Math.floor((windowHeight - LIST_TOP - 8) / LINE_H));
     const shown = Math.min(stack.length, fit);
 
     if (lines.length < shown && !spawning) {
@@ -232,6 +274,26 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect }) 
             visible: false,
           });
           lines.push(entry);
+          const icon = await ctx.addElement({
+            id: `sidebar-edit-${index}`,
+            type: '2dimagesprite',
+            image: EDIT_ICON,
+            position: editIconPosition(index, sidebar.w),
+            size: [EDIT_SIZE, EDIT_SIZE],
+            zIndex: 23,
+            visible: false,
+          });
+          editIcons.push(icon);
+          const remove = await ctx.addElement({
+            id: `sidebar-remove-${index}`,
+            type: '2dimagesprite',
+            image: REMOVE_ICON,
+            position: removeIconPosition(index, sidebar.w),
+            size: [EDIT_SIZE, EDIT_SIZE],
+            zIndex: 23,
+            visible: false,
+          });
+          removeIcons.push(remove);
         }
       })().finally(() => {
         spawning = null;
@@ -240,12 +302,18 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect }) 
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      const icon = editIcons[i];
+      const remove = removeIcons[i];
       const on = i < stack.length && i < fit;
       line.visible = on;
+      if (icon) icon.visible = on;
+      if (remove) remove.visible = on;
       if (!on) continue;
       const name = elementStackName(stack[i], i);
       if (line.text !== name) line.setText?.(name);
       line.position = [16, LIST_TOP + i * LINE_H];
+      if (icon) icon.position = editIconPosition(i, sidebar.w);
+      if (remove) remove.position = removeIconPosition(i, sidebar.w);
     }
     return shown;
   }
@@ -296,7 +364,7 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect }) 
       icon.position = [add.x + add.w / 2, add.y + add.h / 2];
     }
 
-    const shown = syncStack(ctx, win);
+    const shown = syncStack(ctx, sidebar, win.height);
     const selectedIndex = getSelectedIndex?.() ?? -1;
     const selectedBar = byId(elements, 'sidebar-selected');
     if (selectedBar) {
@@ -324,6 +392,22 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect }) 
       }
       if (onSelect && mx >= 0 && mx < sidebar.w) {
         for (let i = 0; i < shown; i++) {
+          if (onRemove) {
+            const [rx, ry] = removeIconPosition(i, sidebar.w);
+            const removeBox = { x: rx - 4, y: ry - 4, w: EDIT_SIZE + 8, h: EDIT_SIZE + 8 };
+            if (hitBox(mx, my, removeBox)) {
+              onRemove(i, ctx);
+              return;
+            }
+          }
+          if (onEdit) {
+            const [ix, iy] = editIconPosition(i, sidebar.w);
+            const iconBox = { x: ix - 4, y: iy - 4, w: EDIT_SIZE + 8, h: EDIT_SIZE + 8 };
+            if (hitBox(mx, my, iconBox)) {
+              onEdit(i);
+              return;
+            }
+          }
           const rowBox = {
             x: 0,
             y: LIST_TOP + i * LINE_H - 2,
