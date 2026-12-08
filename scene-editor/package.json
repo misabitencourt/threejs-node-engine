@@ -1,0 +1,17 @@
+{
+  "name": "scene-editor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Scene editor for threejs-node-engine",
+  "main": "./src/main.js",
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "threejs-node-engine": "file:.."
+  }
+}
