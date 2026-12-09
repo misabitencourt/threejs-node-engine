@@ -61,7 +61,19 @@ function hitBox(x, y, box) {
  * @param {{ justPressed: (key: string) => boolean, isDown: (key: string) => boolean }} keyboard
  * @returns {string|null}
  */
+function modifierDown(keyboard) {
+  return (
+    keyboard.isDown('lctrl') ||
+    keyboard.isDown('rctrl') ||
+    keyboard.isDown('lalt') ||
+    keyboard.isDown('ralt') ||
+    keyboard.isDown('lgui') ||
+    keyboard.isDown('rgui')
+  );
+}
+
 function readTypedKey(keyboard) {
+  if (modifierDown(keyboard)) return null;
   if (keyboard.justPressed('backspace')) return 'backspace';
   if (keyboard.justPressed('space')) return ' ';
   const shift =

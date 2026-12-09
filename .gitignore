@@ -1,6 +1,7 @@
 node_modules/
 output/
 dist/
+scene-editor/config.json
 .DS_Store
 *.log
 /.history

@@ -1,17 +1,16 @@
 /**
- * Load a scene file into engine element definitions.
+ * Load and save a scene file.
  *
- * JSON: an elements array, one element `{ type }`, or an engine config `{ elements }`.
- * JavaScript: the same shapes as `export default` or `export const elements`.
+ * A scene module is `export const scene = [ element, ... ]`.
  */
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { getDialogDirectory } from './config.js';
 
-const SCENE_EXTS = new Set(['.json', '.js', '.mjs', '.cjs']);
+const SCENE_EXTS = new Set(['.js', '.mjs', '.cjs']);
 
 /**
  * System open-file dialog. Returns the chosen path, or null if cancelled.
@@ -21,10 +20,24 @@ const SCENE_EXTS = new Set(['.json', '.js', '.mjs', '.cjs']);
  * @param {{ title: string, linuxFilters: string[], darwinPrompt: string, darwinTypes: string, windowsFilter: string, save?: boolean, filename?: string }} spec
  * @returns {string|null}
  */
+/**
+ * Start the dialog in the last opened or saved scene's directory.
+ * @param {object} spec
+ */
+function withDialogDirectory(spec) {
+  const dir = getDialogDirectory();
+  if (!dir) return spec;
+  if (spec.save && spec.filename && path.isAbsolute(spec.filename)) {
+    return { ...spec, directory: path.dirname(spec.filename) };
+  }
+  return { ...spec, directory: dir };
+}
+
 function openFileDialog(spec) {
-  if (process.platform === 'linux') return openLinux(spec);
-  if (process.platform === 'darwin') return openDarwin(spec);
-  if (process.platform === 'win32') return openWindows(spec);
+  const located = withDialogDirectory(spec);
+  if (process.platform === 'linux') return openLinux(located);
+  if (process.platform === 'darwin') return openDarwin(located);
+  if (process.platform === 'win32') return openWindows(located);
   throw new Error(`No system file dialog for platform ${process.platform}`);
 }
 
@@ -32,12 +45,12 @@ export function openSceneDialog() {
   return openFileDialog({
     title: 'Open scene',
     linuxFilters: [
-      '--file-filter=Scene files (js, json) | *.js *.mjs *.cjs *.json',
+      '--file-filter=Scene files (js) | *.js *.mjs *.cjs',
       '--file-filter=All files | *',
     ],
     darwinPrompt: 'Open scene',
-    darwinTypes: '{"js", "mjs", "cjs", "json"}',
-    windowsFilter: 'Scene files (*.js;*.json)|*.js;*.mjs;*.cjs;*.json|All files (*.*)|*.*',
+    darwinTypes: '{"js", "mjs", "cjs"}',
+    windowsFilter: 'Scene files (*.js)|*.js;*.mjs;*.cjs|All files (*.*)|*.*',
   });
 }
 
@@ -134,11 +147,11 @@ export function saveSceneDialog(suggested = 'scene.js') {
 }
 
 /**
- * Scene module the editor can open again: `export default [ elements ]`.
+ * Scene module the editor can open again: `export const scene = [ elements ]`.
  * @param {object[]} elements
  */
 export function serializeScene(elements) {
-  return `export default ${JSON.stringify(elements, null, 2)};\n`;
+  return `export const scene = ${JSON.stringify(elements, null, 2)};\n`;
 }
 
 /**
@@ -183,25 +196,15 @@ export function openImageDialog() {
 export async function loadSceneElements(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   if (!SCENE_EXTS.has(ext)) {
-    throw new Error(`Unsupported scene file "${ext}". Use .json, .js, .mjs, or .cjs`);
+    throw new Error(`Unsupported scene file "${ext}". Use a JavaScript module`);
   }
 
-  if (ext === '.json') {
-    const text = await readFile(filePath, 'utf8');
-    return normalizeElements(JSON.parse(text));
+  const fileUrl = `${pathToFileURL(filePath).href}?t=${Date.now()}`;
+  const mod = await import(fileUrl);
+  if (!mod || !Array.isArray(mod.scene)) {
+    throw new Error('Scene file must export const scene as an array of elements');
   }
-
-  const source = await readFile(filePath, 'utf8');
-  const trimmed = source.trim();
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      return normalizeElements(JSON.parse(trimmed));
-    } catch {
-      // JavaScript that happens to start with { or [.
-    }
-  }
-
-  return normalizeElements(await importSceneModule(filePath, source));
+  return normalizeElements(mod.scene);
 }
 
 /**
@@ -209,63 +212,15 @@ export async function loadSceneElements(filePath) {
  * @returns {object[]}
  */
 export function normalizeElements(value) {
-  if (Array.isArray(value)) {
-    return value.map((entry, index) => {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        throw new Error(`Element ${index} is not an object`);
-      }
-      return entry;
-    });
+  if (!Array.isArray(value)) {
+    throw new Error('Scene file must export const scene as an array of elements');
   }
-  if (value && typeof value === 'object') {
-    if (Array.isArray(/** @type {{ elements?: unknown }} */ (value).elements)) {
-      return normalizeElements(/** @type {{ elements: unknown[] }} */ (value).elements);
+  return value.map((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`Element ${index} is not an object`);
     }
-    if (typeof /** @type {{ type?: unknown }} */ (value).type === 'string') {
-      return [/** @type {object} */ (value)];
-    }
-  }
-  throw new Error(
-    'Scene file must be an elements array, one element { type }, or { elements: [...] }',
-  );
-}
-
-/**
- * @param {string} filePath
- * @param {string} source
- */
-async function importSceneModule(filePath, source) {
-  const hasExport = /^\s*export\s/m.test(source);
-  const hasCjs = /\bmodule\.exports\b|\bexports\./.test(source);
-
-  if (hasCjs && !hasExport) {
-    const require = createRequire(import.meta.url);
-    const resolved = require.resolve(filePath);
-    delete require.cache[resolved];
-    return require(resolved);
-  }
-
-  const fileUrl = `${pathToFileURL(filePath).href}?t=${Date.now()}`;
-  try {
-    return valueFromModule(await import(fileUrl));
-  } catch (fileError) {
-    try {
-      const dataUrl = `data:text/javascript;charset=utf-8,${encodeURIComponent(source)}`;
-      return valueFromModule(await import(dataUrl));
-    } catch {
-      throw fileError;
-    }
-  }
-}
-
-/**
- * @param {object} mod
- */
-function valueFromModule(mod) {
-  if (mod == null || typeof mod !== 'object') return mod;
-  if (Array.isArray(mod.elements)) return mod.elements;
-  if (mod.default !== undefined) return mod.default;
-  return mod;
+    return entry;
+  });
 }
 
 /**
@@ -273,10 +228,9 @@ function valueFromModule(mod) {
  */
 function openLinux(spec) {
   const args = ['--file-selection', `--title=${spec.title}`, ...spec.linuxFilters];
-  if (spec.save) {
-    args.push('--save', '--confirm-overwrite');
-    if (spec.filename) args.push(`--filename=${spec.filename}`);
-  }
+  if (spec.save) args.push('--save', '--confirm-overwrite');
+  const filename = linuxDialogFilename(spec);
+  if (filename) args.push(`--filename=${filename}`);
   const zenity = spawnSync('zenity', args, { encoding: 'utf8' });
   if (zenity.error) {
     throw new Error('Could not open the system file dialog (zenity)');
@@ -287,12 +241,31 @@ function openLinux(spec) {
 }
 
 /**
- * @param {{ darwinPrompt: string, darwinTypes: string }} spec
+ * Zenity treats a filename that ends with a slash as the starting folder.
+ * @param {{ save?: boolean, filename?: string, directory?: string }} spec
  */
+function linuxDialogFilename(spec) {
+  if (spec.save) {
+    if (spec.filename && path.isAbsolute(spec.filename)) return spec.filename;
+    const name = spec.filename || 'scene.js';
+    return spec.directory ? path.join(spec.directory, name) : name;
+  }
+  if (!spec.directory) return '';
+  return spec.directory.endsWith(path.sep) ? spec.directory : spec.directory + path.sep;
+}
+
+/**
+ * @param {string} value
+ */
+function appleQuote(value) {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
 function openDarwin(spec) {
+  const folder = spec.directory ? ` default location POSIX file "${appleQuote(spec.directory)}"` : '';
   const choose = spec.save
-    ? `choose file name with prompt "${spec.darwinPrompt}" default name "${path.basename(spec.filename || 'scene.js')}"`
-    : `choose file with prompt "${spec.darwinPrompt}" of type ${spec.darwinTypes}`;
+    ? `choose file name with prompt "${spec.darwinPrompt}" default name "${path.basename(spec.filename || 'scene.js')}"${folder}`
+    : `choose file with prompt "${spec.darwinPrompt}" of type ${spec.darwinTypes}${folder}`;
   const script = [
     'try',
     `POSIX path of (${choose})`,
@@ -311,9 +284,12 @@ function openDarwin(spec) {
  */
 function openWindows(spec) {
   const dialog = spec.save ? 'SaveFileDialog' : 'OpenFileDialog';
-  const extra = spec.save
-    ? `$dialog.FileName = '${path.basename(spec.filename || 'scene.js')}'\n$dialog.DefaultExt = 'js'\n$dialog.OverwritePrompt = $true`
+  const folder = spec.directory
+    ? `$dialog.InitialDirectory = '${spec.directory.replace(/'/g, "''")}'`
     : '';
+  const extra = spec.save
+    ? `$dialog.FileName = '${path.basename(spec.filename || 'scene.js').replace(/'/g, "''")}'\n$dialog.DefaultExt = 'js'\n$dialog.OverwritePrompt = $true\n${folder}`
+    : folder;
   const ps = `
 Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.${dialog}

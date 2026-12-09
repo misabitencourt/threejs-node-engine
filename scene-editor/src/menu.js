@@ -2,7 +2,7 @@
  * Menu titles in the editor header (screen pixels, origin top-left, y down).
  *
  * File has Create New, Open, Save, Save As, and Exit.
- * Edit, View, and About are present and have no items yet.
+ * Edit has Scene configuration. View and About have no items yet.
  */
 import { HEADER_H } from './shell.js';
 
@@ -25,7 +25,11 @@ export const MENUS = [
       { id: 'exit', label: 'Exit' },
     ],
   },
-  { id: 'edit', label: 'Edit', items: [] },
+  {
+    id: 'edit',
+    label: 'Edit',
+    items: [{ id: 'scene-config', label: 'Scene configuration' }],
+  },
   { id: 'view', label: 'View', items: [] },
   { id: 'about', label: 'About', items: [] },
 ];
@@ -101,7 +105,7 @@ export function menuElementDefs(windowWidth = 1280) {
       fill: 0x2c313a,
       position: [0, 0],
       size: [windowWidth, BAR_H],
-      zIndex: 20,
+      zIndex: 80,
     },
     {
       id: 'menu-title-hot',
@@ -111,7 +115,7 @@ export function menuElementDefs(windowWidth = 1280) {
       fill: 0x3d4658,
       position: [0, 0],
       size: [72, BAR_H],
-      zIndex: 21,
+      zIndex: 81,
       visible: false,
     },
     {
@@ -122,7 +126,7 @@ export function menuElementDefs(windowWidth = 1280) {
       fill: 0x232830,
       position: [0, BAR_H],
       size: [168, ITEM_H],
-      zIndex: 22,
+      zIndex: 82,
       visible: false,
     },
     {
@@ -133,7 +137,7 @@ export function menuElementDefs(windowWidth = 1280) {
       fill: 0x3d6ea8,
       position: [0, BAR_H],
       size: [168, ITEM_H],
-      zIndex: 23,
+      zIndex: 83,
       visible: false,
     },
   ];
@@ -147,7 +151,7 @@ export function menuElementDefs(windowWidth = 1280) {
       fontSize: FONT,
       padding: 0,
       color: '#e7e9ee',
-      zIndex: 24,
+      zIndex: 84,
     });
     for (const item of menu.items) {
       defs.push({
@@ -158,7 +162,7 @@ export function menuElementDefs(windowWidth = 1280) {
         fontSize: FONT,
         padding: 0,
         color: '#e7e9ee',
-        zIndex: 25,
+        zIndex: 85,
         visible: false,
       });
     }

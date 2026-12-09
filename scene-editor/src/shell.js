@@ -1,7 +1,7 @@
 /**
  * Editor chrome: header (the menu bar), left panel, and the scene preview
- * in the remaining rectangle. The plus button sits in the header; its action
- * is supplied by the caller.
+ * in the remaining rectangle. The plus button sits just below the menu bar,
+ * at the top-right of the preview; its action is supplied by the caller.
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,7 +82,7 @@ export function editorLayout(width, height) {
   };
   const add = {
     x: w - 10 - ADD_SIZE,
-    y: Math.round((HEADER_H - ADD_SIZE) / 2),
+    y: HEADER_H + 8,
     w: ADD_SIZE,
     h: ADD_SIZE,
   };
@@ -144,7 +144,7 @@ export function shellElementDefs(windowWidth = 1280, windowHeight = 720) {
       fill: ADD_IDLE,
       position: [add.x, add.y],
       size: [add.w, add.h],
-      zIndex: 21,
+      zIndex: 30,
     },
     {
       id: 'add-icon',
@@ -155,7 +155,7 @@ export function shellElementDefs(windowWidth = 1280, windowHeight = 720) {
       padding: 0,
       color: '#e7e9ee',
       anchor: [0.5, 0.5],
-      zIndex: 22,
+      zIndex: 31,
     },
   ];
 }

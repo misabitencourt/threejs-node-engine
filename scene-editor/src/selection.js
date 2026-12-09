@@ -8,6 +8,7 @@
  * Clicking the preview picks either.
  */
 import * as THREE from 'three';
+import { pushAction, undoLastAction } from './actions.js';
 import { hitBox } from './menu.js';
 import { editorLayout } from './shell.js';
 
@@ -1048,6 +1049,58 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
     }
   }
 
+  /**
+   * One finished mouse gesture becomes the latest undo entry.
+   * @param {NonNullable<typeof drag>} active
+   */
+  function commitDrag(active) {
+    const list = getElements?.();
+    if (!list || list[active.index] !== active.def) return;
+    if (active.mode === 'move') {
+      pushAction(list, {
+        mode: 'move',
+        def: active.def,
+        position: [active.startPosX, active.startPosY],
+      });
+      return;
+    }
+    if (active.mode === 'scale') {
+      pushAction(list, {
+        mode: 'scale',
+        def: active.def,
+        position: [active.startPosX, active.startPosY],
+        size: [active.startW, active.startH],
+        hasSizeDef: active.hasSizeDef,
+        sizeDef: Array.isArray(active.startSizeDef) ? [...active.startSizeDef] : active.startSizeDef,
+      });
+      return;
+    }
+    if (active.mode === 'axis') {
+      pushAction(list, {
+        mode: 'axis',
+        def: active.def,
+        position: [active.startDefX, active.startDefY, active.startDefZ],
+        root: [active.startRootX, active.startRootY, active.startRootZ],
+      });
+      return;
+    }
+    if (active.mode === 'rotate') {
+      pushAction(list, {
+        mode: 'rotate',
+        def: active.def,
+        rotation: active.startRot.slice(),
+        hadRotation: active.hadRotation,
+      });
+    }
+  }
+
+  /**
+   * @param {typeof drag} active
+   */
+  function finishDrag(active) {
+    if (active?.moved) commitDrag(active);
+  }
+
   function cancelDrag() {
     if (!drag) return;
     if (drag.mode === 'rotate') {
@@ -1143,9 +1196,11 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
     const entries = getEntries?.() ?? [];
 
     if (options.pointer === false) {
+      finishDrag(drag);
       drag = null;
     } else {
       if (!left) {
+        finishDrag(drag);
         drag = null;
       }
 
@@ -1237,7 +1292,10 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
             entries[drag.index] === drag.entry &&
             drag.entry.visible !== false &&
             is3DEntry(drag.entry);
-          if (!sameTarget) drag = null;
+          if (!sameTarget) {
+            finishDrag(drag);
+            drag = null;
+          }
           else if (drag.mode === 'rotate') applyRotateDrag(ctx, options.previewBox, drag, mx, my);
           else applyAxisDrag(ctx, options.previewBox, drag, mx, my);
         } else if (
@@ -1247,6 +1305,7 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
           drag.entry.visible === false ||
           !is2DEntry(drag.entry)
         ) {
+          finishDrag(drag);
           drag = null;
         } else {
           const dx = mx - drag.startMouseX;
@@ -1263,6 +1322,16 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
           }
         }
       }
+    }
+
+    const ctrl = controls.keyboard.isDown('lctrl') || controls.keyboard.isDown('rctrl');
+    const shift =
+      controls.keyboard.isDown('lshift') ||
+      controls.keyboard.isDown('rshift') ||
+      controls.keyboard.isDown('leftshift') ||
+      controls.keyboard.isDown('rightshift');
+    if (!drag && ctrl && !shift && controls.keyboard.justPressed('z')) {
+      undoLastAction(state, entries);
     }
 
     syncDragInfo(elements, win, drag);

@@ -2,7 +2,8 @@
  * Scene editor. Menu bar on top of threejs-node-engine.
  *
  * `state` is the scene being edited: engine element definitions.
- * File → Create New clears it. File → Open replaces it from a .json / .js file.
+ * `state.actions` is the mouse-edit undo queue. It is not written to the scene file.
+ * File → Create New clears it. File → Open replaces it from a JavaScript scene module.
  * File → Save writes a JavaScript module and remembers that path.
  *
  * Run: npm start   (from this directory)
@@ -10,6 +11,7 @@
  */
 import path from 'node:path';
 import { engine } from 'threejs-node-engine';
+import { ensureConfig, rememberPath } from './config.js';
 import { createMenuBar, menuElementDefs } from './menu.js';
 import {
   loadSceneElements,
@@ -23,6 +25,13 @@ import {
 } from './sceneFile.js';
 import { createShell, editorLayout, shellElementDefs } from './shell.js';
 import { createModal, modalElementDefs } from './modal.js';
+import { createSceneConfigModal, sceneConfigElementDefs } from './sceneConfigModal.js';
+import {
+  applyLiveSettings,
+  applySceneField,
+  defaultSceneSettings,
+  resetSceneSettings,
+} from './sceneSettings.js';
 import {
   applyElementField,
   createPropertiesModal,
@@ -31,10 +40,22 @@ import {
 import { createSelection, selectionElementDefs } from './selection.js';
 import { ELEMENT_LIST, defaultElement } from './elements.js';
 
-/** @type {object[]} Engine element defs for the scene being edited. */
+/** @type {object[] & { actions?: object[] }} Engine element defs for the scene being edited. */
 let state = [];
+state.actions = [];
+
+/**
+ * Replace the element list and drop the undo queue.
+ * @param {object[]} elements
+ */
+function setState(elements) {
+  state = elements;
+  state.actions = [];
+}
 /** JavaScript file this scene was opened from or saved to. Later Saves reuse it. */
 let scenePath = null;
+
+ensureConfig();
 
 /** Runtime objects spawned from `state` (1-to-1 by index, null while loading/failed). */
 /** @type {(object | null)[]} */
@@ -190,7 +211,49 @@ const modal = createModal({
   },
 });
 
+const sceneSettings = defaultSceneSettings();
+/** Background spawned from window.backgroundImage, separate from scene elements. */
+let configBackground = null;
+let configBackgroundGen = 0;
+
+/**
+ * @param {object} ctx
+ */
+async function applyConfigBackground(ctx) {
+  const image = String(sceneSettings.window.backgroundImage ?? '').trim();
+  const gen = ++configBackgroundGen;
+  if (configBackground) {
+    detachEntry(configBackground, ctx);
+    configBackground = null;
+  }
+  if (!/\.(png|jpe?g|webp|gif)$/i.test(image)) return;
+  try {
+    const entry = await ctx.addElement({
+      type: 'background',
+      image,
+      imageFill: 'cover',
+    });
+    if (gen !== configBackgroundGen) {
+      detachEntry(entry, ctx);
+      return;
+    }
+    configBackground = entry;
+  } catch (error) {
+    console.error('[scene-editor] Background image failed:', error);
+  }
+}
+
+const sceneConfig = createSceneConfigModal({
+  getSettings: () => sceneSettings,
+  onField(key, raw, ctx) {
+    if (!applySceneField(sceneSettings, key, raw)) return;
+    applyLiveSettings(ctx, sceneSettings, key);
+    if (key === 'backgroundImage') applyConfigBackground(ctx);
+  },
+});
+
 function addElement() {
+  sceneConfig.close();
   modal.open('Add element');
 }
 
@@ -337,6 +400,7 @@ function editElement(index) {
   const def = state[index];
   if (!def) return;
   selectElement(index);
+  sceneConfig.close();
   properties.open(index, def);
 }
 
@@ -374,14 +438,17 @@ const selection = createSelection({
 });
 
 /**
- * Write `state` to the remembered JavaScript file, or ask for one the first time.
+ * Write `state` to the remembered JavaScript file.
+ * `ask` always opens the save dialog and, if a file is chosen, replaces the remembered path.
+ * Cancelling the dialog leaves the current path unchanged.
  * @param {object} ctx
+ * @param {boolean} [ask]
  */
-function saveDocument(ctx) {
-  let file = scenePath;
+function saveDocument(ctx, ask = false) {
+  let file = ask ? null : scenePath;
   if (!file) {
     try {
-      file = saveSceneDialog();
+      file = saveSceneDialog(scenePath || 'scene.js');
     } catch (error) {
       console.error('[scene-editor] Save dialog failed:', error);
       return;
@@ -395,6 +462,7 @@ function saveDocument(ctx) {
     return;
   }
   scenePath = file;
+  rememberPath(file);
   setTitle(ctx, `scene editor — ${path.basename(file)}`);
   console.log(`[scene-editor] Saved ${file} (${state.length} element(s))`);
 }
@@ -408,10 +476,14 @@ const menu = createMenuBar({
 
     if (id === 'new') {
       generation += 1;
-      state = [];
+      setState([]);
       scenePath = null;
       selectedIndex = -1;
       properties.close();
+      sceneConfig.close();
+      resetSceneSettings(sceneSettings);
+      applyLiveSettings(ctx, sceneSettings);
+      applyConfigBackground(ctx);
       clearScene(ctx);
       setTitle(ctx, 'scene editor');
       console.log('[scene-editor] File → Create New');
@@ -420,6 +492,18 @@ const menu = createMenuBar({
 
     if (id === 'save') {
       saveDocument(ctx);
+      return;
+    }
+
+    if (id === 'save-as') {
+      saveDocument(ctx, true);
+      return;
+    }
+
+    if (id === 'scene-config') {
+      modal.close();
+      properties.close();
+      sceneConfig.open(ctx);
       return;
     }
 
@@ -435,11 +519,13 @@ const menu = createMenuBar({
 
       const gen = ++generation;
       properties.close();
+      sceneConfig.close();
       loadSceneElements(file)
         .then((elements) => {
           if (gen !== generation) return;
-          state = elements;
+          setState(elements);
           scenePath = file;
+          rememberPath(file);
           selectedIndex = -1;
           setTitle(ctx, `scene editor — ${path.basename(file)}`);
           console.log(`[scene-editor] Open ${file} (${state.length} element(s))`);
@@ -456,27 +542,33 @@ const menu = createMenuBar({
   },
 });
 
+let pointerHooked = false;
+
 await engine.create({
-  fps: 60,
+  fps: sceneSettings.fps,
+  audio: sceneSettings.audio,
 
   window: {
-    title: 'scene editor',
-    width: 1280,
-    height: 720,
-    resizable: true,
-    background: 0x1a1d23,
+    title: sceneSettings.window.title,
+    width: sceneSettings.window.width,
+    height: sceneSettings.window.height,
+    resizable: sceneSettings.window.resizable,
+    fullscreen: sceneSettings.window.fullscreen,
+    background: sceneSettings.window.background,
     lockPointerOnClick: false,
 
-    camera: {
-      fov: 50,
-      near: 0.1,
-      far: 200,
-      position: [6, 5, 8],
-      lookAt: [0, 0, 0],
-    },
+    camera: sceneSettings.window.camera,
 
     gameloop(ctx) {
-      const pointer = !modal.isOpen() && !properties.isOpen();
+      if (!pointerHooked) {
+        pointerHooked = true;
+        ctx.window.native.on('mouseButtonDown', () => {
+          if (!sceneSettings.window.lockPointerOnClick) return;
+          if (modal.isOpen() || properties.isOpen() || sceneConfig.isOpen()) return;
+          if (!ctx.controls.mouse.locked) ctx.controls.mouse.lock();
+        });
+      }
+      const pointer = !modal.isOpen() && !properties.isOpen() && !sceneConfig.isOpen();
       const menuState = menu.update(ctx, { pointer });
       const clickBlocked = !!menuState?.consumedClick;
       shell.update(ctx, { pointer, clickBlocked });
@@ -488,18 +580,11 @@ await engine.create({
       });
       modal.update(ctx);
       properties.update(ctx);
+      sceneConfig.update(ctx);
     },
   },
 
-  lights: [
-    { type: 'ambient', color: 0xffffff, intensity: 0.55 },
-    {
-      type: 'directional',
-      color: 0xffffff,
-      intensity: 1.1,
-      position: [6, 10, 4],
-    },
-  ],
+  lights: sceneSettings.lights,
 
   elements: [
     ...menuElementDefs(1280),
@@ -507,5 +592,6 @@ await engine.create({
     ...selectionElementDefs(1280, 720),
     ...modalElementDefs(1280, 720, ELEMENT_LIST),
     ...propertiesElementDefs(),
+    ...sceneConfigElementDefs(),
   ],
 });
