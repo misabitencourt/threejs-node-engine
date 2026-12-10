@@ -8,7 +8,7 @@
  * Clicking the preview picks either.
  */
 import * as THREE from 'three';
-import { pushAction, undoLastAction } from './actions.js';
+import { pushAction, redoLastAction, undoLastAction } from './actions.js';
 import { hitBox } from './menu.js';
 import { editorLayout } from './shell.js';
 
@@ -1053,43 +1053,77 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
    * One finished mouse gesture becomes the latest undo entry.
    * @param {NonNullable<typeof drag>} active
    */
+  /**
+   * @param {number[] | undefined} value
+   * @param {number} count
+   */
+  function copyVec(value, count) {
+    const src = Array.isArray(value) ? value : [];
+    return Array.from({ length: count }, (_, i) => Number(src[i]) || 0);
+  }
+
   function commitDrag(active) {
     const list = getElements?.();
     if (!list || list[active.index] !== active.def) return;
+    const def = active.def;
+    const entry = active.entry;
     if (active.mode === 'move') {
       pushAction(list, {
         mode: 'move',
-        def: active.def,
-        position: [active.startPosX, active.startPosY],
+        def,
+        before: { position: [active.startPosX, active.startPosY] },
+        after: { position: copyVec(def.position, 2) },
       });
       return;
     }
     if (active.mode === 'scale') {
       pushAction(list, {
         mode: 'scale',
-        def: active.def,
-        position: [active.startPosX, active.startPosY],
-        size: [active.startW, active.startH],
-        hasSizeDef: active.hasSizeDef,
-        sizeDef: Array.isArray(active.startSizeDef) ? [...active.startSizeDef] : active.startSizeDef,
+        def,
+        before: {
+          position: [active.startPosX, active.startPosY],
+          size: [active.startW, active.startH],
+          hasSizeDef: active.hasSizeDef,
+          sizeDef: Array.isArray(active.startSizeDef) ? [...active.startSizeDef] : active.startSizeDef,
+        },
+        after: {
+          position: copyVec(def.position, 2),
+          size: copyVec(entry?.size, 2),
+          hasSizeDef: true,
+          sizeDef: copyVec(def.size, 2),
+        },
       });
       return;
     }
     if (active.mode === 'axis') {
+      const root = entry?.root?.position;
       pushAction(list, {
         mode: 'axis',
-        def: active.def,
-        position: [active.startDefX, active.startDefY, active.startDefZ],
-        root: [active.startRootX, active.startRootY, active.startRootZ],
+        def,
+        before: {
+          position: [active.startDefX, active.startDefY, active.startDefZ],
+          root: [active.startRootX, active.startRootY, active.startRootZ],
+        },
+        after: {
+          position: copyVec(def.position, 3),
+          root: root ? [root.x, root.y, root.z] : copyVec(def.position, 3),
+        },
       });
       return;
     }
     if (active.mode === 'rotate') {
+      const rot = entry?.root?.rotation;
       pushAction(list, {
         mode: 'rotate',
-        def: active.def,
-        rotation: active.startRot.slice(),
-        hadRotation: active.hadRotation,
+        def,
+        before: {
+          rotation: active.startRot.slice(),
+          hadRotation: active.hadRotation,
+        },
+        after: {
+          rotation: rot ? [rot.x, rot.y, rot.z] : copyVec(def.rotation, 3),
+          hadRotation: true,
+        },
       });
     }
   }
@@ -1332,6 +1366,8 @@ export function createSelection({ getElements, getEntries, getSelectedIndex, onS
       controls.keyboard.isDown('rightshift');
     if (!drag && ctrl && !shift && controls.keyboard.justPressed('z')) {
       undoLastAction(state, entries);
+    } else if (!drag && ctrl && !shift && controls.keyboard.justPressed('y')) {
+      redoLastAction(state, entries);
     }
 
     syncDragInfo(elements, win, drag);

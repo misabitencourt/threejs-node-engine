@@ -27,6 +27,7 @@ import { createShell, editorLayout, shellElementDefs } from './shell.js';
 import { createModal, modalElementDefs } from './modal.js';
 import { createSceneConfigModal, sceneConfigElementDefs } from './sceneConfigModal.js';
 import {
+  adoptSceneConfiguration,
   applyLiveSettings,
   applySceneField,
   defaultSceneSettings,
@@ -37,20 +38,23 @@ import {
   createPropertiesModal,
   propertiesElementDefs,
 } from './propertiesModal.js';
+import { createCameraOrbit } from './cameraOrbit.js';
 import { createSelection, selectionElementDefs } from './selection.js';
 import { ELEMENT_LIST, defaultElement } from './elements.js';
 
-/** @type {object[] & { actions?: object[] }} Engine element defs for the scene being edited. */
+/** @type {object[] & { actions?: object[], redo?: object[] }} Engine element defs for the scene being edited. */
 let state = [];
 state.actions = [];
+state.redo = [];
 
 /**
- * Replace the element list and drop the undo queue.
+ * Replace the element list and drop undo and redo.
  * @param {object[]} elements
  */
 function setState(elements) {
   state = elements;
   state.actions = [];
+  state.redo = [];
 }
 /** JavaScript file this scene was opened from or saved to. Later Saves reuse it. */
 let scenePath = null;
@@ -421,12 +425,48 @@ function removeElement(index, ctx) {
   console.log(`[scene-editor] Removed element (${state.length})`);
 }
 
+/**
+ * Generate a unique `id` for a duplicated element when the source has one.
+ * @param {unknown} id
+ * @param {object[]} elements
+ * @returns {string | null}
+ */
+function uniqueCopyId(id, elements) {
+  const raw = id != null ? String(id).trim() : '';
+  if (!raw) return null;
+  const used = new Set(elements.map((el) => el?.id).filter((v) => v != null).map(String));
+  const base = `${raw}-copy`;
+  if (!used.has(base)) return base;
+  let n = 2;
+  while (used.has(`${base}-${n}`)) n++;
+  return `${base}-${n}`;
+}
+
+/**
+ * Duplicate one scene element and spawn its live object.
+ * @param {number} index
+ * @param {object} ctx
+ */
+function duplicateElement(index, ctx) {
+  const source = state[index];
+  if (!source) return;
+  const gen = generation;
+  const copy = structuredClone(source);
+  const nextId = uniqueCopyId(source.id, state);
+  if (nextId) copy.id = nextId;
+  state.push(copy);
+  sceneEntries.push(null);
+  selectElement(state.length - 1);
+  return appendElement(ctx, copy, gen);
+}
+
 const shell = createShell({
   onAdd: addElement,
   getElements: () => state,
   getSelectedIndex: () => selectedIndex,
   onSelect: selectElement,
   onEdit: editElement,
+  onCopy: duplicateElement,
   onRemove: removeElement,
 });
 
@@ -456,7 +496,7 @@ function saveDocument(ctx, ask = false) {
     if (!file) return;
   }
   try {
-    file = writeSceneFile(file, state);
+    file = writeSceneFile(file, state, sceneSettings);
   } catch (error) {
     console.error('[scene-editor] Could not save scene:', error);
     return;
@@ -521,9 +561,14 @@ const menu = createMenuBar({
       properties.close();
       sceneConfig.close();
       loadSceneElements(file)
-        .then((elements) => {
+        .then(({ elements, configuration }) => {
           if (gen !== generation) return;
           setState(elements);
+          if (configuration) {
+            adoptSceneConfiguration(sceneSettings, configuration);
+            applyLiveSettings(ctx, sceneSettings);
+            applyConfigBackground(ctx);
+          }
           scenePath = file;
           rememberPath(file);
           selectedIndex = -1;
@@ -543,6 +588,7 @@ const menu = createMenuBar({
 });
 
 let pointerHooked = false;
+const cameraOrbit = createCameraOrbit({ getSettings: () => sceneSettings });
 
 await engine.create({
   fps: sceneSettings.fps,
@@ -570,6 +616,10 @@ await engine.create({
       }
       const pointer = !modal.isOpen() && !properties.isOpen() && !sceneConfig.isOpen();
       const menuState = menu.update(ctx, { pointer });
+      cameraOrbit.update(ctx, {
+        pointer,
+        preview: editorLayout(ctx.window.width, ctx.window.height).preview,
+      });
       const clickBlocked = !!menuState?.consumedClick;
       shell.update(ctx, { pointer, clickBlocked });
       selection.update(ctx, {

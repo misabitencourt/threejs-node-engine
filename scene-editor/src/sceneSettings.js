@@ -70,6 +70,30 @@ export function resetSceneSettings(settings) {
 }
 
 /**
+ * Copy a saved `sceneConfiguration` onto the live settings.
+ * Missing pieces stay at the editor defaults.
+ * @param {object} settings
+ * @param {object | null | undefined} configuration
+ */
+export function adoptSceneConfiguration(settings, configuration) {
+  const base = defaultSceneSettings();
+  const src = configuration && typeof configuration === 'object' ? configuration : {};
+  const win = src.window && typeof src.window === 'object' && !Array.isArray(src.window) ? src.window : {};
+  const cam = win.camera && typeof win.camera === 'object' && !Array.isArray(win.camera) ? win.camera : {};
+  settings.fps = src.fps ?? base.fps;
+  settings.audio = src.audio ?? base.audio;
+  settings.window = {
+    ...base.window,
+    ...win,
+    camera: {
+      ...base.window.camera,
+      ...cam,
+    },
+  };
+  settings.lights = Array.isArray(src.lights) ? src.lights : base.lights;
+}
+
+/**
  * @param {number} color
  */
 function formatColor(color) {

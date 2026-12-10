@@ -17,10 +17,11 @@ const LIST_TOP = HEADER_H + 40;
 const EDIT_SIZE = 16;
 const ICON_GAP = 6;
 const EDIT_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/edit.png');
+const COPY_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/copy.png');
 const REMOVE_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/remove.png');
 
 /**
- * Top-left of a 16px row icon. `slot` 0 is the far right (remove), 1 is just left of it (edit).
+ * Top-left of a 16px row icon. `slot` 0 is the far right (remove), 1 is edit, 2 is copy.
  * @param {number} index
  * @param {number} sidebarW
  * @param {number} slot
@@ -30,6 +31,14 @@ function rowIconPosition(index, sidebarW, slot) {
     sidebarW - 12 - EDIT_SIZE - slot * (EDIT_SIZE + ICON_GAP),
     LIST_TOP + index * LINE_H + Math.round((LINE_H - EDIT_SIZE) / 2),
   ];
+}
+
+/**
+ * @param {number} index
+ * @param {number} sidebarW
+ */
+function copyIconPosition(index, sidebarW) {
+  return rowIconPosition(index, sidebarW, 2);
 }
 
 /**
@@ -231,14 +240,17 @@ function renderPreview(renderer, render, scene, camera, width, height) {
  * @param {() => number} [options.getSelectedIndex]
  * @param {(index: number) => void} [options.onSelect]
  * @param {(index: number) => void} [options.onEdit]
+ * @param {(index: number, ctx: object) => void} [options.onCopy]
  * @param {(index: number, ctx: object) => void} [options.onRemove]
  */
-export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, onEdit, onRemove }) {
+export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, onEdit, onCopy, onRemove }) {
   const frame = { width: 1280, height: 720 };
   let patched = false;
   let prevLeft = false;
   /** @type {object[]} Runtime 2dtext rows, one per visible stack line. */
   const lines = [];
+  /** @type {object[]} Copy icons, one per stack line. */
+  const copyIcons = [];
   /** @type {object[]} Edit icons, one per stack line. */
   const editIcons = [];
   /** @type {object[]} Remove icons, one per stack line. */
@@ -274,6 +286,16 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, on
             visible: false,
           });
           lines.push(entry);
+          const copy = await ctx.addElement({
+            id: `sidebar-copy-${index}`,
+            type: '2dimagesprite',
+            image: COPY_ICON,
+            position: copyIconPosition(index, sidebar.w),
+            size: [EDIT_SIZE, EDIT_SIZE],
+            zIndex: 23,
+            visible: false,
+          });
+          copyIcons.push(copy);
           const icon = await ctx.addElement({
             id: `sidebar-edit-${index}`,
             type: '2dimagesprite',
@@ -302,16 +324,19 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, on
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      const copy = copyIcons[i];
       const icon = editIcons[i];
       const remove = removeIcons[i];
       const on = i < stack.length && i < fit;
       line.visible = on;
+      if (copy) copy.visible = on;
       if (icon) icon.visible = on;
       if (remove) remove.visible = on;
       if (!on) continue;
       const name = elementStackName(stack[i], i);
       if (line.text !== name) line.setText?.(name);
       line.position = [16, LIST_TOP + i * LINE_H];
+      if (copy) copy.position = copyIconPosition(i, sidebar.w);
       if (icon) icon.position = editIconPosition(i, sidebar.w);
       if (remove) remove.position = removeIconPosition(i, sidebar.w);
     }
@@ -405,6 +430,14 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, on
             const iconBox = { x: ix - 4, y: iy - 4, w: EDIT_SIZE + 8, h: EDIT_SIZE + 8 };
             if (hitBox(mx, my, iconBox)) {
               onEdit(i);
+              return;
+            }
+          }
+          if (onCopy) {
+            const [cx, cy] = copyIconPosition(i, sidebar.w);
+            const copyBox = { x: cx - 4, y: cy - 4, w: EDIT_SIZE + 8, h: EDIT_SIZE + 8 };
+            if (hitBox(mx, my, copyBox)) {
+              onCopy(i, ctx);
               return;
             }
           }

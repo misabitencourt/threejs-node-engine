@@ -1,14 +1,18 @@
 /**
  * Load and save a scene file.
  *
- * A scene module is `export const scene = [ element, ... ]`.
+ * A scene module is `export const scene` plus `export const sceneConfiguration`.
  */
 import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { getDialogDirectory } from './config.js';
+
+const require = createRequire(import.meta.url);
+const { version: engineVersion } = require('threejs-node-engine/package.json');
 
 const SCENE_EXTS = new Set(['.js', '.mjs', '.cjs']);
 
@@ -147,22 +151,123 @@ export function saveSceneDialog(suggested = 'scene.js') {
 }
 
 /**
- * Scene module the editor can open again: `export const scene = [ elements ]`.
+ * Scene module the editor can open again.
  * @param {object[]} elements
+ * @param {object} configuration
  */
-export function serializeScene(elements) {
-  return `export const scene = ${JSON.stringify(elements, null, 2)};\n`;
+export function serializeScene(elements, configuration) {
+  return (
+    `export const scene = ${JSON.stringify(elements, null, 2)};\n\n` +
+    `export const sceneConfiguration = ${JSON.stringify(configuration ?? {}, null, 2)};\n`
+  );
 }
 
 /**
- * Write the scene elements to a JavaScript file. Adds `.js` when the path has another extension.
+ * Quote a string as a single-quoted JavaScript literal.
+ * @param {string} value
+ * @returns {string}
+ */
+function jsString(value) {
+  return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+}
+
+/**
+ * Derive a valid npm package name from a directory path.
+ * @param {string} dir
+ * @returns {string}
+ */
+function sanitizePackageName(dir) {
+  const base = path.basename(path.resolve(dir)).toLowerCase();
+  const cleaned = base.replace(/[^a-z0-9._-]+/g, '-').replace(/^[._-]+|-+$/g, '');
+  return cleaned || 'threejs-node-scene';
+}
+
+/**
+ * Entry module that imports `threejs-node-engine` and runs the saved scene.
+ * @param {string} sceneFilename
+ * @returns {string}
+ */
+export function serializeMainFile(sceneFilename) {
+  const importPath = jsString(`./${path.basename(sceneFilename)}`);
+  return [
+    `import { engine } from 'threejs-node-engine';`,
+    `import { scene, sceneConfiguration } from ${importPath};`,
+    '',
+    'await engine.create({',
+    '  ...sceneConfiguration,',
+    '  window: {',
+    '    ...sceneConfiguration?.window,',
+    '  },',
+    '  elements: scene,',
+    '});',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Minimal ESM `package.json` with `threejs-node-engine` dependency.
+ * @param {string} dir
+ * @returns {string}
+ */
+export function serializePackageJson(dir) {
+  const pkg = {
+    name: sanitizePackageName(dir),
+    version: '0.1.0',
+    private: true,
+    type: 'module',
+    main: './main.js',
+    scripts: {
+      start: 'node main.js',
+    },
+    engines: {
+      node: '>=18',
+    },
+    dependencies: {
+      'threejs-node-engine': `^${engineVersion}`,
+    },
+  };
+  return `${JSON.stringify(pkg, null, 2)}\n`;
+}
+
+/**
+ * Ensure `main.js` and `package.json` exist in the scene's directory.
+ * Existing files are left untouched.
+ * @param {string} sceneFilePath
+ * @returns {{ mainCreated: boolean, packageCreated: boolean }}
+ */
+export function ensureProjectFiles(sceneFilePath) {
+  const dir = path.dirname(path.resolve(sceneFilePath));
+  const mainPath = path.join(dir, 'main.js');
+  const packagePath = path.join(dir, 'package.json');
+
+  let mainCreated = false;
+  if (!existsSync(mainPath)) {
+    writeFileSync(mainPath, serializeMainFile(sceneFilePath), 'utf8');
+    mainCreated = true;
+  }
+
+  let packageCreated = false;
+  if (!existsSync(packagePath)) {
+    writeFileSync(packagePath, serializePackageJson(dir), 'utf8');
+    packageCreated = true;
+  }
+
+  return { mainCreated, packageCreated };
+}
+
+/**
+ * Write the scene elements and configuration to a JavaScript file.
+ * Adds `.js` when the path has another extension, and creates `main.js`
+ * and `package.json` in the same directory if they do not exist yet.
  * @param {string} filePath
  * @param {object[]} elements
+ * @param {object} configuration
  * @returns {string} path that was written
  */
-export function writeSceneFile(filePath, elements) {
+export function writeSceneFile(filePath, elements, configuration) {
   const file = ensureSceneJs(filePath);
-  writeFileSync(file, serializeScene(elements), 'utf8');
+  writeFileSync(file, serializeScene(elements, configuration), 'utf8');
+  ensureProjectFiles(file);
   return file;
 }
 
@@ -191,7 +296,7 @@ export function openImageDialog() {
 
 /**
  * @param {string} filePath
- * @returns {Promise<object[]>}
+ * @returns {Promise<{ elements: object[], configuration: object | null }>}
  */
 export async function loadSceneElements(filePath) {
   const ext = path.extname(filePath).toLowerCase();
@@ -204,7 +309,23 @@ export async function loadSceneElements(filePath) {
   if (!mod || !Array.isArray(mod.scene)) {
     throw new Error('Scene file must export const scene as an array of elements');
   }
-  return normalizeElements(mod.scene);
+  return {
+    elements: normalizeElements(mod.scene),
+    configuration: normalizeConfiguration(mod.sceneConfiguration),
+  };
+}
+
+/**
+ * `sceneConfiguration` is optional so a module that only exports `scene` still opens.
+ * @param {unknown} value
+ * @returns {object | null}
+ */
+export function normalizeConfiguration(value) {
+  if (value == null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Scene file must export const sceneConfiguration as an object');
+  }
+  return value;
 }
 
 /**
