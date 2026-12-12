@@ -27,6 +27,8 @@ export const ElementType = Object.freeze({
   bitmap2d: '2dbitmap',
   text: 'text',
   text2d: '2dtext',
+  sfx: 'sfx',
+  music: 'music',
 });
 
 const LABELS = Object.freeze({
@@ -40,6 +42,8 @@ const LABELS = Object.freeze({
   [ElementType.bitmap2d]: '2D bitmap',
   [ElementType.text]: 'Text',
   [ElementType.text2d]: '2D text',
+  [ElementType.sfx]: 'Sound effect',
+  [ElementType.music]: 'Music',
 });
 
 /** One entry per {@link ElementType}, in enum order. */
@@ -153,6 +157,21 @@ export function defaultElement(type, index = 0) {
         fill: 0x3d6ea8,
         position: hud,
         pixelScale: 6,
+      };
+    case ElementType.sfx:
+      return {
+        type,
+        file: asset('sfx.mp3'),
+        volume: 0.85,
+        autoplay: false,
+      };
+    case ElementType.music:
+      return {
+        type,
+        file: asset('music.ogg'),
+        volume: 0.4,
+        loop: true,
+        autoplay: true,
       };
     default:
       throw new Error(`Unknown element type: ${type}`);

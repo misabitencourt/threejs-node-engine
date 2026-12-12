@@ -294,6 +294,31 @@ export function openImageDialog() {
   });
 }
 
+/** System dialog for any file. Returns the path, or null if cancelled. */
+export function openAnyFileDialog() {
+  return openFileDialog({
+    title: 'Choose file',
+    linuxFilters: ['--file-filter=All files | *'],
+    darwinPrompt: 'Choose file',
+    darwinTypes: '',
+    windowsFilter: 'All files (*.*)|*.*',
+  });
+}
+
+/** System dialog for an audio file. Returns the path, or null if cancelled. */
+export function openAudioDialog() {
+  return openFileDialog({
+    title: 'Choose audio',
+    linuxFilters: [
+      '--file-filter=Audio files | *.wav *.mp3 *.ogg *.flac',
+      '--file-filter=All files | *',
+    ],
+    darwinPrompt: 'Choose audio',
+    darwinTypes: '{"wav", "mp3", "ogg", "flac", "public.audio"}',
+    windowsFilter: 'Audio files (*.wav;*.mp3;*.ogg;*.flac)|*.wav;*.mp3;*.ogg;*.flac|All files (*.*)|*.*',
+  });
+}
+
 /**
  * @param {string} filePath
  * @returns {Promise<{ elements: object[], configuration: object | null }>}
@@ -384,9 +409,10 @@ function appleQuote(value) {
 
 function openDarwin(spec) {
   const folder = spec.directory ? ` default location POSIX file "${appleQuote(spec.directory)}"` : '';
+  const typeFilter = spec.darwinTypes ? ` of type ${spec.darwinTypes}` : '';
   const choose = spec.save
     ? `choose file name with prompt "${spec.darwinPrompt}" default name "${path.basename(spec.filename || 'scene.js')}"${folder}`
-    : `choose file with prompt "${spec.darwinPrompt}" of type ${spec.darwinTypes}${folder}`;
+    : `choose file with prompt "${spec.darwinPrompt}"${typeFilter}${folder}`;
   const script = [
     'try',
     `POSIX path of (${choose})`,

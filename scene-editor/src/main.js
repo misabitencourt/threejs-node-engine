@@ -9,13 +9,24 @@
  * Run: npm start   (from this directory)
  *      npm run editor   (from the engine repo)
  */
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { engine } from 'threejs-node-engine';
-import { ensureConfig, rememberPath } from './config.js';
+import {
+  ensureConfig,
+  getDialogDirectory,
+  getProjectSettings,
+  rememberPath,
+  setProjectSetting,
+} from './config.js';
 import { createMenuBar, menuElementDefs } from './menu.js';
 import {
+  ensureProjectFiles,
   loadSceneElements,
   loadTileText,
+  openAnyFileDialog,
+  openAudioDialog,
   openImageDialog,
   openModelDialog,
   openSceneDialog,
@@ -26,6 +37,11 @@ import {
 import { createShell, editorLayout, shellElementDefs } from './shell.js';
 import { createModal, modalElementDefs } from './modal.js';
 import { createSceneConfigModal, sceneConfigElementDefs } from './sceneConfigModal.js';
+import {
+  createProjectSettingsModal,
+  projectSettingsElementDefs,
+} from './projectSettingsModal.js';
+import { alertElementDefs, createAlertModal } from './alertModal.js';
 import {
   adoptSceneConfiguration,
   applyLiveSettings,
@@ -256,8 +272,63 @@ const sceneConfig = createSceneConfigModal({
   },
 });
 
+function openPackageJson() {
+  const dir = scenePath ? path.dirname(scenePath) : getDialogDirectory();
+  if (!dir) {
+    console.warn('[scene-editor] Save or open a scene first to edit package.json');
+    return;
+  }
+  if (scenePath) ensureProjectFiles(scenePath);
+  const pkgPath = path.join(dir, 'package.json');
+  if (!existsSync(pkgPath)) {
+    console.warn(`[scene-editor] No package.json found in ${dir}`);
+    return;
+  }
+  const editorCmd = getProjectSettings().codeEditor.trim();
+  const opener =
+    editorCmd ||
+    (process.platform === 'darwin'
+      ? 'open'
+      : process.platform === 'win32'
+        ? 'start ""'
+        : 'xdg-open');
+  try {
+    const quoted = `"${pkgPath.replace(/"/g, '\\"')}"`;
+    const child = spawn(`${opener} ${quoted}`, {
+      shell: true,
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+  } catch (error) {
+    console.error('[scene-editor] Could not open package.json:', error);
+  }
+}
+
+const alertModal = createAlertModal();
+
+const projectSettings = createProjectSettingsModal({
+  getSettings: getProjectSettings,
+  onField(key, value) {
+    setProjectSetting(key, value);
+  },
+  onEditPackageJson: openPackageJson,
+  onBrowseFile() {
+    try {
+      return openAnyFileDialog();
+    } catch (error) {
+      console.error('[scene-editor] File dialog failed:', error);
+      return null;
+    }
+  },
+  onInfo(field) {
+    alertModal.open({ title: field.label, message: field.info });
+  },
+});
+
 function addElement() {
   sceneConfig.close();
+  projectSettings.close();
   modal.open('Add element');
 }
 
@@ -395,6 +466,40 @@ const properties = createPropertiesModal({
     console.log(`[scene-editor] Texture → ${file}`);
     return respawnElement(ctx, index);
   },
+  onChangeAudio(index, ctx) {
+    const def = state[index];
+    if (
+      !def ||
+      (def.type !== 'sfx' &&
+        def.type !== 'sound' &&
+        def.type !== 'soundeffect' &&
+        def.type !== 'music' &&
+        def.type !== 'soundtrack')
+    ) {
+      return;
+    }
+    let file;
+    try {
+      file = openAudioDialog();
+    } catch (error) {
+      console.error('[scene-editor] Audio dialog failed:', error);
+      return;
+    }
+    if (!file) return;
+    def.file = file;
+    delete def.audio;
+    delete def.src;
+    delete def.path;
+    console.log(`[scene-editor] Audio → ${file}`);
+    properties.open(index, def);
+    return respawnElement(ctx, index);
+  },
+  onPlayAudio(index) {
+    const entry = sceneEntries[index];
+    if (typeof entry?.play === 'function') {
+      void entry.play();
+    }
+  },
 });
 
 /**
@@ -405,6 +510,7 @@ function editElement(index) {
   if (!def) return;
   selectElement(index);
   sceneConfig.close();
+  projectSettings.close();
   properties.open(index, def);
 }
 
@@ -521,6 +627,7 @@ const menu = createMenuBar({
       selectedIndex = -1;
       properties.close();
       sceneConfig.close();
+      projectSettings.close();
       resetSceneSettings(sceneSettings);
       applyLiveSettings(ctx, sceneSettings);
       applyConfigBackground(ctx);
@@ -543,7 +650,16 @@ const menu = createMenuBar({
     if (id === 'scene-config') {
       modal.close();
       properties.close();
+      projectSettings.close();
       sceneConfig.open(ctx);
+      return;
+    }
+
+    if (id === 'project-settings') {
+      modal.close();
+      properties.close();
+      sceneConfig.close();
+      projectSettings.open();
       return;
     }
 
@@ -560,6 +676,7 @@ const menu = createMenuBar({
       const gen = ++generation;
       properties.close();
       sceneConfig.close();
+      projectSettings.close();
       loadSceneElements(file)
         .then(({ elements, configuration }) => {
           if (gen !== generation) return;
@@ -610,11 +727,24 @@ await engine.create({
         pointerHooked = true;
         ctx.window.native.on('mouseButtonDown', () => {
           if (!sceneSettings.window.lockPointerOnClick) return;
-          if (modal.isOpen() || properties.isOpen() || sceneConfig.isOpen()) return;
+          if (
+            modal.isOpen() ||
+            properties.isOpen() ||
+            sceneConfig.isOpen() ||
+            projectSettings.isOpen() ||
+            alertModal.isOpen()
+          ) {
+            return;
+          }
           if (!ctx.controls.mouse.locked) ctx.controls.mouse.lock();
         });
       }
-      const pointer = !modal.isOpen() && !properties.isOpen() && !sceneConfig.isOpen();
+      const pointer =
+        !modal.isOpen() &&
+        !properties.isOpen() &&
+        !sceneConfig.isOpen() &&
+        !projectSettings.isOpen() &&
+        !alertModal.isOpen();
       const menuState = menu.update(ctx, { pointer });
       cameraOrbit.update(ctx, {
         pointer,
@@ -631,6 +761,8 @@ await engine.create({
       modal.update(ctx);
       properties.update(ctx);
       sceneConfig.update(ctx);
+      projectSettings.update(ctx, { blocked: alertModal.isOpen() });
+      alertModal.update(ctx);
     },
   },
 
@@ -643,5 +775,7 @@ await engine.create({
     ...modalElementDefs(1280, 720, ELEMENT_LIST),
     ...propertiesElementDefs(),
     ...sceneConfigElementDefs(),
+    ...projectSettingsElementDefs(),
+    ...alertElementDefs(),
   ],
 });

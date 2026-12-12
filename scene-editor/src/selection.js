@@ -55,7 +55,12 @@ export function is2DEntry(entry) {
  * @returns {boolean}
  */
 function is3DEntry(entry) {
-  return !!entry?.root?.isObject3D && entry.mount !== 'camera' && entry.mount !== 'background';
+  return (
+    !!entry?.root?.isObject3D &&
+    entry.mount !== 'camera' &&
+    entry.mount !== 'background' &&
+    entry.mount !== 'audio'
+  );
 }
 
 /**

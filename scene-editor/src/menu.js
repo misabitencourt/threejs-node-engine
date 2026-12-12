@@ -28,7 +28,10 @@ export const MENUS = [
   {
     id: 'edit',
     label: 'Edit',
-    items: [{ id: 'scene-config', label: 'Scene configuration' }],
+    items: [
+      { id: 'scene-config', label: 'Scene configuration' },
+      { id: 'project-settings', label: 'Project settings' },
+    ],
   },
   { id: 'view', label: 'View', items: [] },
   { id: 'about', label: 'About', items: [] },

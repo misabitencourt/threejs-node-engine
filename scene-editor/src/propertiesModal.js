@@ -37,6 +37,8 @@ const OBJECT_SCALE = new Set([
 /** Map scale is one number baked into the terrain mesh. */
 const MAP_SCALE = new Set(['heightmap', '3dtile', 'tile3d', 'tilemap']);
 const TEXT = new Set(['text', '2dtext']);
+const AUDIO = new Set(['sfx', 'sound', 'soundeffect', 'music', 'soundtrack']);
+const MUSIC = new Set(['music', 'soundtrack']);
 const IMAGE_BUTTON = new Set(['2dimagesprite', 'heightmap']);
 const TILE_BUTTON = new Set(['3dtile', 'tile3d', 'tilemap']);
 const TEXTURE_BUTTON = new Set([
@@ -62,6 +64,10 @@ export const PROPERTY_FIELDS = [
   { key: 'opacity', label: 'Opacity' },
   { key: 'mirrorX', label: 'Mirror X' },
   { key: 'mirrorY', label: 'Mirror Y' },
+  { key: 'file', label: 'Audio file' },
+  { key: 'volume', label: 'Volume' },
+  { key: 'loop', label: 'Loop' },
+  { key: 'autoplay', label: 'Autoplay' },
 ];
 
 /**
@@ -69,7 +75,13 @@ export const PROPERTY_FIELDS = [
  * @param {string} key
  */
 export function fieldApplies(type, key) {
-  if (key === 'id' || key === 'visible') return true;
+  if (key === 'id') return true;
+  if (AUDIO.has(type)) {
+    if (key === 'file' || key === 'volume' || key === 'autoplay') return true;
+    if (key === 'loop') return MUSIC.has(type);
+    return false;
+  }
+  if (key === 'visible') return true;
   if (key === 'text') return TEXT.has(type);
   if (key === 'position') return type !== 'background';
   if (key === 'scale') return OBJECT_SCALE.has(type) || MAP_SCALE.has(type);
@@ -138,6 +150,16 @@ export function formatField(def, key) {
       return def?.mirrorX ? 'true' : 'false';
     case 'mirrorY':
       return def?.mirrorY ? 'true' : 'false';
+    case 'file': {
+      const path = def?.file ?? def?.audio ?? def?.src ?? def?.path ?? '';
+      return path != null ? String(path) : '';
+    }
+    case 'volume':
+      return def?.volume != null ? String(def.volume) : MUSIC.has(def?.type) ? '0.4' : '0.85';
+    case 'loop':
+      return def?.loop !== false ? 'true' : 'false';
+    case 'autoplay':
+      return (def?.autoplay != null ? !!def.autoplay : MUSIC.has(def?.type)) ? 'true' : 'false';
     default:
       return '';
   }
@@ -286,6 +308,33 @@ export function applyElementField(def, entry, key, raw) {
   }
 
   if (key === 'mirrorX' || key === 'mirrorY') {
+    const value = parseBool(raw);
+    if (value == null) return;
+    def[key] = value;
+    if (live) live[key] = value;
+    if (entry) entry[key] = value;
+    return;
+  }
+
+  if (key === 'file') {
+    const value = String(raw).trim();
+    def.file = value;
+    if (live) live.file = value;
+    if (entry) entry.file = value;
+    return;
+  }
+
+  if (key === 'volume') {
+    const n = Number(String(raw).trim());
+    if (!Number.isFinite(n)) return;
+    const volume = Math.min(1, Math.max(0, n));
+    def.volume = volume;
+    if (live) live.volume = volume;
+    if (entry) entry.volume = volume;
+    return;
+  }
+
+  if (key === 'loop' || key === 'autoplay') {
     const value = parseBool(raw);
     if (value == null) return;
     def[key] = value;
@@ -481,6 +530,8 @@ export function propertiesElementDefs() {
  * @param {(index: number, ctx: object) => void} [options.onChangeModel]
  * @param {(index: number, ctx: object) => void} [options.onChangeTile]
  * @param {(index: number, ctx: object) => void} [options.onChangeTexture]
+ * @param {(index: number, ctx: object) => void} [options.onChangeAudio]
+ * @param {(index: number, ctx: object) => void} [options.onPlayAudio]
  */
 export function createPropertiesModal({
   onField,
@@ -488,6 +539,8 @@ export function createPropertiesModal({
   onChangeModel,
   onChangeTile,
   onChangeTexture,
+  onChangeAudio,
+  onPlayAudio,
 } = {}) {
   let shown = false;
   let index = -1;
@@ -503,7 +556,7 @@ export function createPropertiesModal({
       field.key,
       createTextInput({
         idPrefix: `props-in-${field.key}`,
-        maxLength: field.key === 'text' ? 160 : 64,
+        maxLength: field.key === 'text' || field.key === 'file' ? 160 : 64,
         onChange(value) {
           if (shown && index >= 0 && frameCtx) onField?.(index, field.key, value, frameCtx);
         },
@@ -566,9 +619,18 @@ export function createPropertiesModal({
     const textureLabel = byId(elements, 'props-texture-label');
     const showModel = shown && elementType === 'gltf';
     const showTile = shown && TILE_BUTTON.has(elementType);
-    const showImage = showModel || showTile || (shown && IMAGE_BUTTON.has(elementType));
-    const showTexture = shown && TEXTURE_BUTTON.has(elementType);
-    const fileLabel = showModel ? 'Change model' : showTile ? 'Change tile' : 'Change image';
+    const showAudio = shown && AUDIO.has(elementType);
+    const showImage =
+      showModel || showTile || showAudio || (shown && IMAGE_BUTTON.has(elementType));
+    const showTexture = showAudio || (shown && TEXTURE_BUTTON.has(elementType));
+    const fileLabel = showModel
+      ? 'Change model'
+      : showTile
+        ? 'Change tile'
+        : showAudio
+          ? 'Change audio'
+          : 'Change image';
+    const secondLabel = showAudio ? 'Play' : 'Change texture';
     const chrome = [backdrop, panelEl, titleEl, closeEl, closeLabel, typeEl];
     for (const part of chrome) {
       if (part) part.visible = shown;
@@ -579,9 +641,10 @@ export function createPropertiesModal({
     if (textureLabel) textureLabel.visible = showTexture;
 
     const { panel, close: closeBox } = propertiesBox(win.width, win.height);
-    PROPERTY_FIELDS.forEach((field, fieldIndex) => {
+    let visibleSlot = 0;
+    PROPERTY_FIELDS.forEach((field) => {
       const applies = shown && fieldApplies(elementType, field.key);
-      const layout = fieldLayout(panel, fieldIndex);
+      const layout = fieldLayout(panel, applies ? visibleSlot++ : 0);
       const label = byId(elements, `props-label-${field.key}`);
       if (label) {
         label.visible = applies;
@@ -649,6 +712,7 @@ export function createPropertiesModal({
     if (textureLabel) {
       textureLabel.visible = showTexture;
       textureLabel.position = [textureBox.x + textureBox.w / 2, textureBox.y + textureBox.h / 2];
+      if (textureLabel.text !== secondLabel) textureLabel.setText?.(secondLabel);
     }
     if (imageBtn?.fill) imageBtn.fill(overImage ? IMAGE_HOVER : IMAGE_IDLE);
 
@@ -667,9 +731,11 @@ export function createPropertiesModal({
     if (click && overImage) {
       if (elementType === 'gltf') onChangeModel?.(index, ctx);
       else if (TILE_BUTTON.has(elementType)) onChangeTile?.(index, ctx);
+      else if (AUDIO.has(elementType)) onChangeAudio?.(index, ctx);
       else onChangeImage?.(index, ctx);
     } else if (click && overTexture) {
-      onChangeTexture?.(index, ctx);
+      if (AUDIO.has(elementType)) onPlayAudio?.(index, ctx);
+      else onChangeTexture?.(index, ctx);
     }
   }
 
