@@ -8,7 +8,7 @@
 import { createTextInput, textInputElementDefs } from './textInput.js';
 
 const MODAL_W = 760;
-const MODAL_H = 520;
+const MODAL_H = 560;
 const TITLE_H = 44;
 const CLOSE = 28;
 const CLOSE_IDLE = 0x3d4658;
@@ -37,9 +37,17 @@ const OBJECT_SCALE = new Set([
 /** Map scale is one number baked into the terrain mesh. */
 const MAP_SCALE = new Set(['heightmap', '3dtile', 'tile3d', 'tilemap']);
 const TEXT = new Set(['text', '2dtext']);
+const SPRITE = new Set([
+  '2dimagesprite',
+  'imageSprite2d',
+  'imagesprite2d',
+  '3dimagesprite',
+  'imagesprite',
+  'imageSprite',
+]);
 const AUDIO = new Set(['sfx', 'sound', 'soundeffect', 'music', 'soundtrack']);
 const MUSIC = new Set(['music', 'soundtrack']);
-const IMAGE_BUTTON = new Set(['2dimagesprite', 'heightmap']);
+const IMAGE_BUTTON = new Set([...SPRITE, 'heightmap']);
 const TILE_BUTTON = new Set(['3dtile', 'tile3d', 'tilemap']);
 const TEXTURE_BUTTON = new Set([
   'heightmap',
@@ -64,6 +72,10 @@ export const PROPERTY_FIELDS = [
   { key: 'opacity', label: 'Opacity' },
   { key: 'mirrorX', label: 'Mirror X' },
   { key: 'mirrorY', label: 'Mirror Y' },
+  { key: 'cropX', label: 'Sprite X' },
+  { key: 'cropY', label: 'Sprite Y' },
+  { key: 'cropW', label: 'Sprite width' },
+  { key: 'cropH', label: 'Sprite height' },
   { key: 'file', label: 'Audio file' },
   { key: 'volume', label: 'Volume' },
   { key: 'loop', label: 'Loop' },
@@ -86,6 +98,9 @@ export function fieldApplies(type, key) {
   if (key === 'position') return type !== 'background';
   if (key === 'scale') return OBJECT_SCALE.has(type) || MAP_SCALE.has(type);
   if (key === 'rotation' || key === 'pushForce') return TRANSFORM.has(type);
+  if (key === 'cropX' || key === 'cropY' || key === 'cropW' || key === 'cropH') {
+    return SPRITE.has(type);
+  }
   if (key === 'zIndex' || key === 'opacity' || key === 'mirrorX' || key === 'mirrorY') {
     return HUD.has(type);
   }
@@ -150,6 +165,14 @@ export function formatField(def, key) {
       return def?.mirrorX ? 'true' : 'false';
     case 'mirrorY':
       return def?.mirrorY ? 'true' : 'false';
+    case 'cropX':
+      return def?.crop?.x != null ? String(def.crop.x) : '';
+    case 'cropY':
+      return def?.crop?.y != null ? String(def.crop.y) : '';
+    case 'cropW':
+      return def?.crop?.w != null ? String(def.crop.w) : '';
+    case 'cropH':
+      return def?.crop?.h != null ? String(def.crop.h) : '';
     case 'file': {
       const path = def?.file ?? def?.audio ?? def?.src ?? def?.path ?? '';
       return path != null ? String(path) : '';
@@ -313,6 +336,29 @@ export function applyElementField(def, entry, key, raw) {
     def[key] = value;
     if (live) live[key] = value;
     if (entry) entry[key] = value;
+    return;
+  }
+
+  if (key === 'cropX' || key === 'cropY' || key === 'cropW' || key === 'cropH') {
+    const text = String(raw).trim();
+    if (text === '') return;
+    const n = Number(text);
+    if (!Number.isFinite(n)) return;
+    const isSize = key === 'cropW' || key === 'cropH';
+    if (isSize ? !(n > 0) : n < 0) return;
+    const rect = {
+      x: def.crop?.x ?? entry?.crop?.x ?? 0,
+      y: def.crop?.y ?? entry?.crop?.y ?? 0,
+      w: def.crop?.w ?? entry?.crop?.w ?? entry?.sheetSize?.width ?? 1,
+      h: def.crop?.h ?? entry?.crop?.h ?? entry?.sheetSize?.height ?? 1,
+    };
+    if (key === 'cropX') rect.x = n;
+    else if (key === 'cropY') rect.y = n;
+    else if (key === 'cropW') rect.w = n;
+    else rect.h = n;
+    def.crop = rect;
+    if (live) live.crop = { ...rect };
+    if (entry) entry.crop = { ...rect };
     return;
   }
 
@@ -603,9 +649,11 @@ export function createPropertiesModal({
 
   /**
    * @param {object} ctx
+   * @param {{ blocked?: boolean }} [options]
    */
-  function update(ctx) {
+  function update(ctx, options = {}) {
     frameCtx = ctx;
+    const blocked = !!options.blocked;
     const { controls, elements, window: win } = ctx;
     const backdrop = byId(elements, 'props-backdrop');
     const panelEl = byId(elements, 'props-panel');
@@ -650,7 +698,7 @@ export function createPropertiesModal({
         label.visible = applies;
         if (applies) label.position = layout.label;
       }
-      inputs[field.key].update(ctx, { visible: applies, box: layout.input });
+      inputs[field.key].update(ctx, { visible: applies, box: layout.input, blocked });
     });
 
     if (!shown) {
@@ -695,8 +743,8 @@ export function createPropertiesModal({
       if (imageLabel.text !== fileLabel) imageLabel.setText?.(fileLabel);
     }
 
-    const overClose = hitBox(controls.mouse.x, controls.mouse.y, closeBox);
-    const overImage = showImage && hitBox(controls.mouse.x, controls.mouse.y, imageBox);
+    const overClose = !blocked && hitBox(controls.mouse.x, controls.mouse.y, closeBox);
+    const overImage = !blocked && showImage && hitBox(controls.mouse.x, controls.mouse.y, imageBox);
     if (closeEl?.fill) closeEl.fill(overClose ? CLOSE_HOVER : CLOSE_IDLE);
     const textureBox = {
       x: showImage ? imageBox.x + imageBox.w + 12 : imageBox.x,
@@ -716,13 +764,14 @@ export function createPropertiesModal({
     }
     if (imageBtn?.fill) imageBtn.fill(overImage ? IMAGE_HOVER : IMAGE_IDLE);
 
-    const overTexture = showTexture && hitBox(controls.mouse.x, controls.mouse.y, textureBox);
+    const overTexture = !blocked && showTexture && hitBox(controls.mouse.x, controls.mouse.y, textureBox);
     if (textureBtn?.fill) textureBtn.fill(overTexture ? IMAGE_HOVER : IMAGE_IDLE);
 
     const left = controls.mouse.isDown('left');
-    const click = left && !prevLeft && !armClick;
+    const click = left && !prevLeft && !armClick && !blocked;
     prevLeft = left;
     armClick = false;
+    if (blocked) return;
 
     if (controls.keyboard.justPressed('escape') || (click && overClose)) {
       close();

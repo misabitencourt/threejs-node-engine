@@ -19,6 +19,16 @@ const ICON_GAP = 6;
 const EDIT_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/edit.png');
 const COPY_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/copy.png');
 const REMOVE_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/remove.png');
+const FILE_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/file.png');
+const PLAY_ICON = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../assets/play.png');
+
+/**
+ * Top-left of the file icon to the right of the `Scene` title.
+ * @param {number} sidebarW
+ */
+function fileIconPosition(sidebarW) {
+  return [sidebarW - 12 - EDIT_SIZE, HEADER_H + 13];
+}
 
 /**
  * Top-left of a 16px row icon. `slot` 0 is the far right (remove), 1 is edit, 2 is copy.
@@ -95,7 +105,19 @@ export function editorLayout(width, height) {
     w: ADD_SIZE,
     h: ADD_SIZE,
   };
-  return { header, sidebar, preview, add };
+  const ai = {
+    x: add.x - 8 - ADD_SIZE,
+    y: add.y,
+    w: ADD_SIZE,
+    h: ADD_SIZE,
+  };
+  const play = {
+    x: ai.x - 8 - ADD_SIZE,
+    y: add.y,
+    w: ADD_SIZE,
+    h: ADD_SIZE,
+  };
+  return { header, sidebar, preview, add, ai, play };
 }
 
 /**
@@ -112,7 +134,7 @@ function hitBox(x, y, box) {
  * @param {number} [windowHeight]
  */
 export function shellElementDefs(windowWidth = 1280, windowHeight = 720) {
-  const { sidebar, add } = editorLayout(windowWidth, windowHeight);
+  const { sidebar, add, ai, play } = editorLayout(windowWidth, windowHeight);
   return [
     {
       id: 'sidebar',
@@ -133,6 +155,14 @@ export function shellElementDefs(windowWidth = 1280, windowHeight = 720) {
       padding: 0,
       color: '#c5cad3',
       zIndex: 21,
+    },
+    {
+      id: 'sidebar-open-main',
+      type: '2dimagesprite',
+      image: FILE_ICON,
+      position: fileIconPosition(sidebar.w),
+      size: [EDIT_SIZE, EDIT_SIZE],
+      zIndex: 22,
     },
     {
       id: 'sidebar-selected',
@@ -161,6 +191,45 @@ export function shellElementDefs(windowWidth = 1280, windowHeight = 720) {
       text: '+',
       position: [add.x + add.w / 2, add.y + add.h / 2],
       fontSize: 22,
+      padding: 0,
+      color: '#e7e9ee',
+      anchor: [0.5, 0.5],
+      zIndex: 31,
+    },
+    {
+      id: 'play-button',
+      type: '2dbitmap',
+      width: 1,
+      height: 1,
+      fill: ADD_IDLE,
+      position: [play.x, play.y],
+      size: [play.w, play.h],
+      zIndex: 30,
+    },
+    {
+      id: 'play-icon',
+      type: '2dimagesprite',
+      image: PLAY_ICON,
+      position: [play.x + (play.w - EDIT_SIZE) / 2, play.y + (play.h - EDIT_SIZE) / 2],
+      size: [EDIT_SIZE, EDIT_SIZE],
+      zIndex: 31,
+    },
+    {
+      id: 'ai-button',
+      type: '2dbitmap',
+      width: 1,
+      height: 1,
+      fill: ADD_IDLE,
+      position: [ai.x, ai.y],
+      size: [ai.w, ai.h],
+      zIndex: 30,
+    },
+    {
+      id: 'ai-icon',
+      type: '2dtext',
+      text: 'AI',
+      position: [ai.x + ai.w / 2, ai.y + ai.h / 2],
+      fontSize: 13,
       padding: 0,
       color: '#e7e9ee',
       anchor: [0.5, 0.5],
@@ -236,6 +305,9 @@ function renderPreview(renderer, render, scene, camera, width, height) {
 /**
  * @param {object} options
  * @param {(ctx: object) => void} options.onAdd
+ * @param {(ctx: object) => void} [options.onPlay]
+ * @param {(ctx: object) => void} [options.onAi]
+ * @param {(ctx: object) => void} [options.onOpenMain]
  * @param {() => object[]} [options.getElements]  scene stack (`state`)
  * @param {() => number} [options.getSelectedIndex]
  * @param {(index: number) => void} [options.onSelect]
@@ -243,7 +315,18 @@ function renderPreview(renderer, render, scene, camera, width, height) {
  * @param {(index: number, ctx: object) => void} [options.onCopy]
  * @param {(index: number, ctx: object) => void} [options.onRemove]
  */
-export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, onEdit, onCopy, onRemove }) {
+export function createShell({
+  onAdd,
+  onPlay,
+  onAi,
+  onOpenMain,
+  getElements,
+  getSelectedIndex,
+  onSelect,
+  onEdit,
+  onCopy,
+  onRemove,
+}) {
   const frame = { width: 1280, height: 720 };
   let patched = false;
   let prevLeft = false;
@@ -373,11 +456,15 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, on
     frame.height = win.height;
     installPreview(renderer);
 
-    const { sidebar, add } = editorLayout(win.width, win.height);
+    const { sidebar, add, ai, play } = editorLayout(win.width, win.height);
     const panel = byId(elements, 'sidebar');
     if (panel) {
       panel.position = [sidebar.x, sidebar.y];
       panel.size = [sidebar.w, sidebar.h];
+    }
+    const openMain = byId(elements, 'sidebar-open-main');
+    if (openMain) {
+      openMain.position = fileIconPosition(sidebar.w);
     }
     const button = byId(elements, 'add-button');
     const icon = byId(elements, 'add-icon');
@@ -387,6 +474,24 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, on
     }
     if (icon) {
       icon.position = [add.x + add.w / 2, add.y + add.h / 2];
+    }
+    const playBtn = byId(elements, 'play-button');
+    const playIcon = byId(elements, 'play-icon');
+    if (playBtn) {
+      playBtn.position = [play.x, play.y];
+      playBtn.size = [play.w, play.h];
+    }
+    if (playIcon) {
+      playIcon.position = [play.x + (play.w - EDIT_SIZE) / 2, play.y + (play.h - EDIT_SIZE) / 2];
+    }
+    const aiBtn = byId(elements, 'ai-button');
+    const aiIcon = byId(elements, 'ai-icon');
+    if (aiBtn) {
+      aiBtn.position = [ai.x, ai.y];
+      aiBtn.size = [ai.w, ai.h];
+    }
+    if (aiIcon) {
+      aiIcon.position = [ai.x + ai.w / 2, ai.y + ai.h / 2];
     }
 
     const shown = syncStack(ctx, sidebar, win.height);
@@ -409,11 +514,31 @@ export function createShell({ onAdd, getElements, getSelectedIndex, onSelect, on
     if (options.pointer === false) return;
 
     const over = hitBox(mx, my, add);
+    const overAi = hitBox(mx, my, ai);
+    const overPlay = hitBox(mx, my, play);
     if (button?.fill) button.fill(over ? ADD_HOVER : ADD_IDLE);
+    if (aiBtn?.fill) aiBtn.fill(overAi ? ADD_HOVER : ADD_IDLE);
+    if (playBtn?.fill) playBtn.fill(overPlay ? ADD_HOVER : ADD_IDLE);
     if (click && !options.clickBlocked) {
       if (over) {
         onAdd(ctx);
         return;
+      }
+      if (overAi) {
+        onAi?.(ctx);
+        return;
+      }
+      if (overPlay) {
+        onPlay?.(ctx);
+        return;
+      }
+      if (onOpenMain && mx >= 0 && mx < sidebar.w) {
+        const [fx, fy] = fileIconPosition(sidebar.w);
+        const fileBox = { x: fx - 4, y: fy - 4, w: EDIT_SIZE + 8, h: EDIT_SIZE + 8 };
+        if (hitBox(mx, my, fileBox)) {
+          onOpenMain(ctx);
+          return;
+        }
       }
       if (onSelect && mx >= 0 && mx < sidebar.w) {
         for (let i = 0; i < shown; i++) {

@@ -34,7 +34,11 @@ export const MENUS = [
     ],
   },
   { id: 'view', label: 'View', items: [] },
-  { id: 'about', label: 'About', items: [] },
+  {
+    id: 'about',
+    label: 'About',
+    items: [{ id: 'version', label: 'Version' }],
+  },
 ];
 
 /**

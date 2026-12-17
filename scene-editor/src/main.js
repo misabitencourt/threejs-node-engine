@@ -11,9 +11,11 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { engine } from 'threejs-node-engine';
 import {
+  adoptProjectSettings,
   ensureConfig,
   getDialogDirectory,
   getProjectSettings,
@@ -23,6 +25,7 @@ import {
 import { createMenuBar, menuElementDefs } from './menu.js';
 import {
   ensureProjectFiles,
+  importAssetFile,
   loadSceneElements,
   loadTileText,
   openAnyFileDialog,
@@ -42,6 +45,8 @@ import {
   projectSettingsElementDefs,
 } from './projectSettingsModal.js';
 import { alertElementDefs, createAlertModal } from './alertModal.js';
+import { createLoadingModal, loadingElementDefs } from './loadingModal.js';
+import { aiPromptElementDefs, createAiPromptModal } from './aiPromptModal.js';
 import {
   adoptSceneConfiguration,
   applyLiveSettings,
@@ -57,6 +62,10 @@ import {
 import { createCameraOrbit } from './cameraOrbit.js';
 import { createSelection, selectionElementDefs } from './selection.js';
 import { ELEMENT_LIST, defaultElement } from './elements.js';
+
+const require = createRequire(import.meta.url);
+const editorPkg = require('../package.json');
+const enginePkg = require('threejs-node-engine/package.json');
 
 /** @type {object[] & { actions?: object[], redo?: object[] }} Engine element defs for the scene being edited. */
 let state = [];
@@ -141,6 +150,28 @@ function clearScene(ctx) {
   sceneEntries = [];
 }
 
+function resolveEditorPath(value) {
+  if (!scenePath || typeof value !== 'string' || !value || path.isAbsolute(value)) return value;
+  const candidate = path.resolve(path.dirname(scenePath), value);
+  return existsSync(candidate) ? candidate : value;
+}
+
+function resolveDefForEditor(def) {
+  const cloned = structuredClone(def);
+  if (!cloned || typeof cloned !== 'object' || !scenePath) return cloned;
+  if (typeof cloned.image === 'string') cloned.image = resolveEditorPath(cloned.image);
+  if (typeof cloned.model === 'string') cloned.model = resolveEditorPath(cloned.model);
+  if (typeof cloned.file === 'string') cloned.file = resolveEditorPath(cloned.file);
+  if (
+    cloned.texture &&
+    typeof cloned.texture === 'object' &&
+    typeof cloned.texture.image === 'string'
+  ) {
+    cloned.texture = { ...cloned.texture, image: resolveEditorPath(cloned.texture.image) };
+  }
+  return cloned;
+}
+
 /**
  * Rebuild the world from `state`.
  * @param {object} ctx
@@ -154,7 +185,7 @@ async function applyState(ctx, gen) {
     if (gen !== generation) return;
     const def = state[i];
     try {
-      const entry = await ctx.addElement(structuredClone(def));
+      const entry = await ctx.addElement(resolveDefForEditor(def));
       if (gen !== generation) {
         detachEntry(entry, ctx);
         return;
@@ -186,7 +217,7 @@ function setTitle(ctx, title) {
  */
 async function appendElement(ctx, def, gen) {
   try {
-    const entry = await ctx.addElement(structuredClone(def));
+    const entry = await ctx.addElement(resolveDefForEditor(def));
     if (gen !== generation) {
       detachEntry(entry, ctx);
       return;
@@ -272,16 +303,20 @@ const sceneConfig = createSceneConfigModal({
   },
 });
 
-function openPackageJson() {
+/**
+ * Open a project file using the configured `codeEditor` (or OS default opener).
+ * @param {string} filename
+ */
+function openProjectFileInEditor(filename) {
   const dir = scenePath ? path.dirname(scenePath) : getDialogDirectory();
   if (!dir) {
-    console.warn('[scene-editor] Save or open a scene first to edit package.json');
+    console.warn(`[scene-editor] Save or open a scene first to open ${filename}`);
     return;
   }
   if (scenePath) ensureProjectFiles(scenePath);
-  const pkgPath = path.join(dir, 'package.json');
-  if (!existsSync(pkgPath)) {
-    console.warn(`[scene-editor] No package.json found in ${dir}`);
+  const targetPath = path.join(dir, filename);
+  if (!existsSync(targetPath)) {
+    console.warn(`[scene-editor] No ${filename} found in ${dir}`);
     return;
   }
   const editorCmd = getProjectSettings().codeEditor.trim();
@@ -293,7 +328,7 @@ function openPackageJson() {
         ? 'start ""'
         : 'xdg-open');
   try {
-    const quoted = `"${pkgPath.replace(/"/g, '\\"')}"`;
+    const quoted = `"${targetPath.replace(/"/g, '\\"')}"`;
     const child = spawn(`${opener} ${quoted}`, {
       shell: true,
       detached: true,
@@ -301,11 +336,266 @@ function openPackageJson() {
     });
     child.unref();
   } catch (error) {
-    console.error('[scene-editor] Could not open package.json:', error);
+    console.error(`[scene-editor] Could not open ${filename}:`, error);
   }
 }
 
+function openPackageJson() {
+  openProjectFileInEditor('package.json');
+}
+
+function openMainJs() {
+  openProjectFileInEditor('main.js');
+}
+
 const alertModal = createAlertModal();
+const loadingModal = createLoadingModal();
+
+/**
+ * Quote a prompt string for shell execution.
+ * @param {string} value
+ */
+function shellQuote(value) {
+  if (process.platform === 'win32') {
+    return `"${String(value).replace(/"/g, '\\"')}"`;
+  }
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Build the full AI prompt with fixed instructions protecting the scene module and its exports.
+ * @param {string} sceneFilePath
+ * @param {string} userPrompt
+ */
+function buildAiPrompt(sceneFilePath, userPrompt) {
+  const sceneName = path.basename(sceneFilePath);
+  return [
+    `IMPORTANT: Do not rename or move the "${sceneName}" module, and keep its exports ("scene", "sceneConfiguration", "editorSettings") intact so the scene editor does not break.`,
+    '',
+    String(userPrompt ?? '').trim(),
+  ].join('\n');
+}
+
+/**
+ * Load a scene module from disk, apply its settings and elements, and remember its path.
+ * @param {object} ctx
+ * @param {string} file
+ */
+function openSceneFromPath(ctx, file) {
+  const gen = ++generation;
+  properties.close();
+  sceneConfig.close();
+  projectSettings.close();
+  aiPrompt.close();
+  return loadSceneElements(file)
+    .then(({ elements, configuration, editorSettings }) => {
+      if (gen !== generation) return;
+      setState(elements);
+      if (configuration) {
+        adoptSceneConfiguration(sceneSettings, configuration);
+        applyLiveSettings(ctx, sceneSettings);
+        applyConfigBackground(ctx);
+      }
+      if (editorSettings) adoptProjectSettings(editorSettings);
+      scenePath = file;
+      rememberPath(file);
+      selectedIndex = -1;
+      setTitle(ctx, `scene editor — ${path.basename(file)}`);
+      console.log(`[scene-editor] Open ${file} (${state.length} element(s))`);
+      return applyState(ctx, gen);
+    })
+    .catch((error) => {
+      console.error(`[scene-editor] Could not open ${file}:`, error);
+    });
+}
+
+function runAiPrompt(promptText, ctx) {
+  if (loadingModal.isOpen()) return;
+  const aiCli = getProjectSettings().aiCli.trim();
+  if (!aiCli) {
+    aiPrompt.close();
+    alertModal.open({
+      title: 'AI CLI not configured',
+      message: 'Configure the AI CLI command in Edit -> Project settings first.',
+    });
+    return;
+  }
+  const trimmed = String(promptText ?? '').trim();
+  if (!trimmed) {
+    aiPrompt.close();
+    alertModal.open({
+      title: 'Empty prompt',
+      message: 'Enter an AI prompt before running.',
+    });
+    return;
+  }
+  if (!scenePath) {
+    aiPrompt.close();
+    alertModal.open({
+      title: 'Save scene first',
+      message: 'Save or open a scene before running an AI prompt.',
+    });
+    return;
+  }
+
+  const targetScene = scenePath;
+  try {
+    writeSceneFile(targetScene, state, sceneSettings, getProjectSettings());
+  } catch (error) {
+    aiPrompt.close();
+    alertModal.open({
+      title: 'Save failed',
+      message: error?.message || 'Could not save scene before running AI prompt.',
+    });
+    return;
+  }
+
+  const dir = path.dirname(targetScene);
+  const fullPrompt = buildAiPrompt(targetScene, trimmed);
+  aiPrompt.close();
+  loadingModal.open({
+    title: 'Running AI prompt',
+    message: 'Executing AI CLI, please wait...',
+  });
+
+  let output = '';
+  let settled = false;
+  const finishError = (message) => {
+    if (settled) return;
+    settled = true;
+    loadingModal.close();
+    alertModal.open({ title: 'AI prompt failed', message });
+  };
+
+  try {
+    const child = spawn(`${aiCli} ${shellQuote(fullPrompt)}`, {
+      cwd: dir,
+      shell: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout?.on('data', (chunk) => {
+      output += chunk.toString();
+    });
+    child.stderr?.on('data', (chunk) => {
+      output += chunk.toString();
+    });
+    child.on('error', (error) => {
+      finishError(error?.message || 'Failed to start AI CLI command.');
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      loadingModal.close();
+      if (code !== 0) {
+        const lines = output
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean);
+        const detail = lines.slice(-3).join(' ') || `AI CLI exited with code ${code}`;
+        alertModal.open({ title: 'AI prompt failed', message: detail });
+        return;
+      }
+      void openSceneFromPath(ctx, targetScene).then(() => {
+        try {
+          writeSceneFile(targetScene, state, sceneSettings, getProjectSettings());
+        } catch (error) {
+          console.error('[scene-editor] Could not save scene after AI prompt:', error);
+        }
+      });
+    });
+  } catch (error) {
+    finishError(error?.message || 'Failed to start AI CLI command.');
+  }
+}
+
+const aiPrompt = createAiPromptModal({
+  onRun: runAiPrompt,
+});
+
+function launchMainProcess(dir, mainPath) {
+  try {
+    const child = spawn(process.execPath, [mainPath], {
+      cwd: dir,
+      detached: true,
+      stdio: 'inherit',
+    });
+    child.on('error', (error) => {
+      console.error('[scene-editor] Could not run main.js:', error);
+    });
+    child.unref();
+    console.log(`[scene-editor] Running ${mainPath}`);
+  } catch (error) {
+    console.error('[scene-editor] Could not run main.js:', error);
+  }
+}
+
+function runMainJs() {
+  if (loadingModal.isOpen()) return;
+  const dir = scenePath ? path.dirname(scenePath) : getDialogDirectory();
+  if (!dir) {
+    console.warn('[scene-editor] Save or open a scene first to run main.js');
+    return;
+  }
+  if (scenePath) ensureProjectFiles(scenePath);
+  const mainPath = path.join(dir, 'main.js');
+  if (!existsSync(mainPath)) {
+    console.warn(`[scene-editor] No main.js found in ${dir}`);
+    return;
+  }
+  if (existsSync(path.join(dir, 'node_modules'))) {
+    launchMainProcess(dir, mainPath);
+    return;
+  }
+
+  loadingModal.open({
+    title: 'Installing dependencies',
+    message: 'Running npm install, please wait...',
+  });
+
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  let output = '';
+  let settled = false;
+  const finishError = (message) => {
+    if (settled) return;
+    settled = true;
+    loadingModal.close();
+    alertModal.open({ title: 'npm install failed', message });
+  };
+
+  try {
+    const installer = spawn(npmCmd, ['install'], {
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: process.platform === 'win32',
+    });
+    installer.stdout?.on('data', (chunk) => {
+      output += chunk.toString();
+    });
+    installer.stderr?.on('data', (chunk) => {
+      output += chunk.toString();
+    });
+    installer.on('error', (error) => {
+      finishError(error?.message || 'Failed to start npm install.');
+    });
+    installer.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      loadingModal.close();
+      if (code === 0) {
+        launchMainProcess(dir, mainPath);
+        return;
+      }
+      const lines = output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const detail = lines.slice(-3).join(' ') || `npm install exited with code ${code}`;
+      alertModal.open({ title: 'npm install failed', message: detail });
+    });
+  } catch (error) {
+    finishError(error?.message || 'Failed to start npm install.');
+  }
+}
 
 const projectSettings = createProjectSettingsModal({
   getSettings: getProjectSettings,
@@ -329,6 +619,7 @@ const projectSettings = createProjectSettingsModal({
 function addElement() {
   sceneConfig.close();
   projectSettings.close();
+  aiPrompt.close();
   modal.open('Add element');
 }
 
@@ -344,7 +635,7 @@ async function respawnElement(ctx, index) {
   if (previous) detachEntry(previous, ctx);
   sceneEntries[index] = null;
   try {
-    const entry = await ctx.addElement(structuredClone(def));
+    const entry = await ctx.addElement(resolveDefForEditor(def));
     if (state[index] !== def) {
       detachEntry(entry, ctx);
       return;
@@ -374,6 +665,34 @@ function queueRespawn(ctx, index) {
   return job;
 }
 
+function pickAndImportAsset(openDialog) {
+  if (!scenePath) {
+    alertModal.open({
+      title: 'Save scene first',
+      message: 'Please save the scene file before selecting an asset.',
+    });
+    return null;
+  }
+  let file;
+  try {
+    file = openDialog();
+  } catch (error) {
+    console.error('[scene-editor] Asset dialog failed:', error);
+    return null;
+  }
+  if (!file) return null;
+  try {
+    return importAssetFile(scenePath, file);
+  } catch (error) {
+    console.error('[scene-editor] Could not copy asset:', error);
+    alertModal.open({
+      title: 'Asset copy failed',
+      message: error?.message || 'Could not copy asset into ./assets.',
+    });
+    return null;
+  }
+}
+
 const properties = createPropertiesModal({
   onField(index, key, raw, ctx) {
     const def = state[index];
@@ -383,30 +702,27 @@ const properties = createPropertiesModal({
   },
   onChangeImage(index, ctx) {
     const def = state[index];
-    if (!def || (def.type !== '2dimagesprite' && def.type !== 'heightmap')) return;
-    let file;
-    try {
-      file = openImageDialog();
-    } catch (error) {
-      console.error('[scene-editor] Image dialog failed:', error);
-      return;
-    }
+    const isSprite =
+      def &&
+      (def.type === '2dimagesprite' ||
+        def.type === 'imageSprite2d' ||
+        def.type === 'imagesprite2d' ||
+        def.type === '3dimagesprite' ||
+        def.type === 'imagesprite' ||
+        def.type === 'imageSprite');
+    if (!def || (!isSprite && def.type !== 'heightmap')) return;
+    const file = pickAndImportAsset(openImageDialog);
     if (!file) return;
     def.image = file;
-    if (def.type === '2dimagesprite') delete def.crop;
+    if (isSprite) delete def.crop;
     console.log(`[scene-editor] Image → ${file}`);
+    if (isSprite) properties.open(index, def);
     return respawnElement(ctx, index);
   },
   onChangeModel(index, ctx) {
     const def = state[index];
     if (!def || def.type !== 'gltf') return;
-    let file;
-    try {
-      file = openModelDialog();
-    } catch (error) {
-      console.error('[scene-editor] Model dialog failed:', error);
-      return;
-    }
+    const file = pickAndImportAsset(openModelDialog);
     if (!file) return;
     def.model = file;
     delete def.path;
@@ -449,13 +765,7 @@ const properties = createPropertiesModal({
         def.type === 'tilemap');
     const surfaced = def && (def.type === 'geometry' || def.type === 'text' || def.type === '3dtext');
     if (!terrain && !surfaced) return;
-    let file;
-    try {
-      file = openImageDialog();
-    } catch (error) {
-      console.error('[scene-editor] Texture dialog failed:', error);
-      return;
-    }
+    const file = pickAndImportAsset(openImageDialog);
     if (!file) return;
     const previous = def.texture && typeof def.texture === 'object' ? def.texture : {};
     def.texture = {
@@ -478,13 +788,7 @@ const properties = createPropertiesModal({
     ) {
       return;
     }
-    let file;
-    try {
-      file = openAudioDialog();
-    } catch (error) {
-      console.error('[scene-editor] Audio dialog failed:', error);
-      return;
-    }
+    const file = pickAndImportAsset(openAudioDialog);
     if (!file) return;
     def.file = file;
     delete def.audio;
@@ -511,6 +815,7 @@ function editElement(index) {
   selectElement(index);
   sceneConfig.close();
   projectSettings.close();
+  aiPrompt.close();
   properties.open(index, def);
 }
 
@@ -566,8 +871,19 @@ function duplicateElement(index, ctx) {
   return appendElement(ctx, copy, gen);
 }
 
+function openAiPrompt() {
+  modal.close();
+  properties.close();
+  sceneConfig.close();
+  projectSettings.close();
+  aiPrompt.open();
+}
+
 const shell = createShell({
   onAdd: addElement,
+  onPlay: runMainJs,
+  onAi: openAiPrompt,
+  onOpenMain: openMainJs,
   getElements: () => state,
   getSelectedIndex: () => selectedIndex,
   onSelect: selectElement,
@@ -602,7 +918,7 @@ function saveDocument(ctx, ask = false) {
     if (!file) return;
   }
   try {
-    file = writeSceneFile(file, state, sceneSettings);
+    file = writeSceneFile(file, state, sceneSettings, getProjectSettings());
   } catch (error) {
     console.error('[scene-editor] Could not save scene:', error);
     return;
@@ -628,6 +944,7 @@ const menu = createMenuBar({
       properties.close();
       sceneConfig.close();
       projectSettings.close();
+      aiPrompt.close();
       resetSceneSettings(sceneSettings);
       applyLiveSettings(ctx, sceneSettings);
       applyConfigBackground(ctx);
@@ -651,6 +968,7 @@ const menu = createMenuBar({
       modal.close();
       properties.close();
       projectSettings.close();
+      aiPrompt.close();
       sceneConfig.open(ctx);
       return;
     }
@@ -659,7 +977,25 @@ const menu = createMenuBar({
       modal.close();
       properties.close();
       sceneConfig.close();
+      aiPrompt.close();
       projectSettings.open();
+      return;
+    }
+
+    if (id === 'version') {
+      modal.close();
+      properties.close();
+      sceneConfig.close();
+      projectSettings.close();
+      aiPrompt.close();
+      alertModal.open({
+        title: 'About this version',
+        message: [
+          `Scene Editor v${editorPkg.version}`,
+          `Engine: ${enginePkg.name} v${enginePkg.version}`,
+          `Node.js ${process.version}`,
+        ].join('\n'),
+      });
       return;
     }
 
@@ -673,29 +1009,7 @@ const menu = createMenuBar({
       }
       if (!file) return;
 
-      const gen = ++generation;
-      properties.close();
-      sceneConfig.close();
-      projectSettings.close();
-      loadSceneElements(file)
-        .then(({ elements, configuration }) => {
-          if (gen !== generation) return;
-          setState(elements);
-          if (configuration) {
-            adoptSceneConfiguration(sceneSettings, configuration);
-            applyLiveSettings(ctx, sceneSettings);
-            applyConfigBackground(ctx);
-          }
-          scenePath = file;
-          rememberPath(file);
-          selectedIndex = -1;
-          setTitle(ctx, `scene editor — ${path.basename(file)}`);
-          console.log(`[scene-editor] Open ${file} (${state.length} element(s))`);
-          return applyState(ctx, gen);
-        })
-        .catch((error) => {
-          console.error(`[scene-editor] Could not open ${file}:`, error);
-        });
+      openSceneFromPath(ctx, file);
       return;
     }
 
@@ -732,7 +1046,9 @@ await engine.create({
             properties.isOpen() ||
             sceneConfig.isOpen() ||
             projectSettings.isOpen() ||
-            alertModal.isOpen()
+            aiPrompt.isOpen() ||
+            alertModal.isOpen() ||
+            loadingModal.isOpen()
           ) {
             return;
           }
@@ -744,7 +1060,9 @@ await engine.create({
         !properties.isOpen() &&
         !sceneConfig.isOpen() &&
         !projectSettings.isOpen() &&
-        !alertModal.isOpen();
+        !aiPrompt.isOpen() &&
+        !alertModal.isOpen() &&
+        !loadingModal.isOpen();
       const menuState = menu.update(ctx, { pointer });
       cameraOrbit.update(ctx, {
         pointer,
@@ -759,9 +1077,11 @@ await engine.create({
         previewBox: editorLayout(ctx.window.width, ctx.window.height).preview,
       });
       modal.update(ctx);
-      properties.update(ctx);
+      properties.update(ctx, { blocked: alertModal.isOpen() || loadingModal.isOpen() });
       sceneConfig.update(ctx);
-      projectSettings.update(ctx, { blocked: alertModal.isOpen() });
+      projectSettings.update(ctx, { blocked: alertModal.isOpen() || loadingModal.isOpen() });
+      aiPrompt.update(ctx);
+      loadingModal.update(ctx);
       alertModal.update(ctx);
     },
   },
@@ -776,6 +1096,8 @@ await engine.create({
     ...propertiesElementDefs(),
     ...sceneConfigElementDefs(),
     ...projectSettingsElementDefs(),
+    ...aiPromptElementDefs(),
+    ...loadingElementDefs(),
     ...alertElementDefs(),
   ],
 });

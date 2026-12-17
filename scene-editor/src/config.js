@@ -88,6 +88,16 @@ export function setProjectSetting(key, value) {
   return true;
 }
 
+/**
+ * Copy loaded `editorSettings` onto the stored project settings and persist.
+ * @param {unknown} raw
+ */
+export function adoptProjectSettings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  config.projectSettings = normalizeProjectSettings(raw);
+  writeConfig();
+}
+
 /** Directory of the last opened or saved file, if that folder still exists. */
 export function getDialogDirectory() {
   if (!config.lastPath) return null;

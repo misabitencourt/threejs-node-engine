@@ -4,7 +4,7 @@
  * A scene module is `export const scene` plus `export const sceneConfiguration`.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -154,11 +154,13 @@ export function saveSceneDialog(suggested = 'scene.js') {
  * Scene module the editor can open again.
  * @param {object[]} elements
  * @param {object} configuration
+ * @param {object} [editorSettings]
  */
-export function serializeScene(elements, configuration) {
+export function serializeScene(elements, configuration, editorSettings) {
   return (
     `export const scene = ${JSON.stringify(elements, null, 2)};\n\n` +
-    `export const sceneConfiguration = ${JSON.stringify(configuration ?? {}, null, 2)};\n`
+    `export const sceneConfiguration = ${JSON.stringify(configuration ?? {}, null, 2)};\n\n` +
+    `export const editorSettings = ${JSON.stringify(editorSettings ?? {}, null, 2)};\n`
   );
 }
 
@@ -197,6 +199,10 @@ export function serializeMainFile(sceneFilename) {
     '  ...sceneConfiguration,',
     '  window: {',
     '    ...sceneConfiguration?.window,',
+    '    gameloop(ctx) {',
+    '      const { delta, camera, elements, controls, audio } = ctx;',
+    '      // Game tick loop',
+    '    },',
     '  },',
     '  elements: scene,',
     '});',
@@ -256,17 +262,36 @@ export function ensureProjectFiles(sceneFilePath) {
 }
 
 /**
+ * Copy `sourceFilePath` into `<sceneDir>/assets/` and return `./assets/<name>`.
+ * @param {string} sceneFilePath
+ * @param {string} sourceFilePath
+ * @returns {string}
+ */
+export function importAssetFile(sceneFilePath, sourceFilePath) {
+  const projectDir = path.dirname(path.resolve(sceneFilePath));
+  const assetsDir = path.join(projectDir, 'assets');
+  mkdirSync(assetsDir, { recursive: true });
+  const src = path.resolve(sourceFilePath);
+  const dest = path.join(assetsDir, path.basename(src));
+  if (src !== dest) {
+    copyFileSync(src, dest);
+  }
+  return `./${path.relative(projectDir, dest).split(path.sep).join('/')}`;
+}
+
+/**
  * Write the scene elements and configuration to a JavaScript file.
  * Adds `.js` when the path has another extension, and creates `main.js`
  * and `package.json` in the same directory if they do not exist yet.
  * @param {string} filePath
  * @param {object[]} elements
  * @param {object} configuration
+ * @param {object} [editorSettings]
  * @returns {string} path that was written
  */
-export function writeSceneFile(filePath, elements, configuration) {
+export function writeSceneFile(filePath, elements, configuration, editorSettings) {
   const file = ensureSceneJs(filePath);
-  writeFileSync(file, serializeScene(elements, configuration), 'utf8');
+  writeFileSync(file, serializeScene(elements, configuration, editorSettings), 'utf8');
   ensureProjectFiles(file);
   return file;
 }
@@ -321,7 +346,7 @@ export function openAudioDialog() {
 
 /**
  * @param {string} filePath
- * @returns {Promise<{ elements: object[], configuration: object | null }>}
+ * @returns {Promise<{ elements: object[], configuration: object | null, editorSettings: object | null }>}
  */
 export async function loadSceneElements(filePath) {
   const ext = path.extname(filePath).toLowerCase();
@@ -337,7 +362,21 @@ export async function loadSceneElements(filePath) {
   return {
     elements: normalizeElements(mod.scene),
     configuration: normalizeConfiguration(mod.sceneConfiguration),
+    editorSettings: normalizeEditorSettings(mod.editorSettings),
   };
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} exportName
+ * @returns {object | null}
+ */
+function normalizeOptionalObject(value, exportName) {
+  if (value == null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Scene file must export const ${exportName} as an object`);
+  }
+  return value;
 }
 
 /**
@@ -346,11 +385,16 @@ export async function loadSceneElements(filePath) {
  * @returns {object | null}
  */
 export function normalizeConfiguration(value) {
-  if (value == null) return null;
-  if (typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('Scene file must export const sceneConfiguration as an object');
-  }
-  return value;
+  return normalizeOptionalObject(value, 'sceneConfiguration');
+}
+
+/**
+ * `editorSettings` is optional so older scene modules still open.
+ * @param {unknown} value
+ * @returns {object | null}
+ */
+export function normalizeEditorSettings(value) {
+  return normalizeOptionalObject(value, 'editorSettings');
 }
 
 /**
